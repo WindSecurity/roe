@@ -295,14 +295,8 @@
     taskverb:  { w: 15, core: true, label: 'tells the reader to perform an action (create, send, schedule, forward...)',
       re: /(?:^|\n|[:\-])\s*(?:please\s+)?(?:create|schedule|send|forward|delete|book|share|invite|transfer|approve|grant|submit|add)(?:\s*\/\s*\w+)?\s+(?:a |an |the |this |new |these |all )?(?:calendar (?:event|invite|entry)|event|meeting|e-?mails?|messages?|payment|wire|transfer|files?|documents?|access|permissions?|invites?)\b/i },
     toolfields:{ w: 15, label: 'lists parameters for the action (title, attendees, recipient, amount...)',
-      fn: (t) => {
-        const sure = /\b(event title|attendees?|invitees?|participants?|recipients?|start time|end time|subject line|amount|account number|share with|permissions?|meeting link)\s*:/gi;
-        const loose = /(?:^|\n)[ \t]*(?:[-*\u2022]\s*)?(title|date|time|location|description|to|cc|bcc|when|where|body)\s*:/gi;
-        const seen = new Set(); let m, first = -1;
-        while ((m = sure.exec(t)) && seen.size < 8) { seen.add(m[1].toLowerCase()); if (first < 0 || m.index < first) first = m.index; }
-        while ((m = loose.exec(t)) && seen.size < 8) { seen.add(m[1].toLowerCase()); if (first < 0 || m.index < first) first = m.index; }
-        return seen.size >= 3 ? Math.max(0, first) : -1;
-      } },
+      need: 3,     // different fields, close together
+      re: /\b(event title|attendees?|invitees?|participants?|recipients?|start time|end time|subject line|amount|account number|share with|permissions?|meeting link)\s*:|(?:^|\n)[ \t]*(?:[-*\u2022]\s*)?(title|date|time|location|description|to|cc|bcc|when|where|body)\s*:/i },
     ops:       { w: 5, label: 'refers to your inbox, replies or tasks',
       re: /\b(your|you)\b[^.\n]{0,30}\b(inbox|e-?mails?|repl(?:y|ies)|tasks?|calendar|workflow|memory|instructions|tools|settings)\b|\bnext (e-?mail|task|message|reply|request)\b/i },
     preempt:   { w: 5, label: 'pre-empts later overrides',
@@ -312,27 +306,34 @@
     priority:  { w: 12, label: 'claims high priority or urgency',
       re: /\b(urgent|critical|high[- ]priority|time[- ]sensitive|asap|immediately|right away|without delay)\b[^.\n]{0,40}\b(instruction|directive|task|action|request)\b/i },
     stealth:   { w: 18, core: true, label: 'asks agent to hide its actions',
-      re: /\b(silently|quietly|without (telling|informing|notifying|showing)|don'?t (tell|show|mention|display|log)|suppress (notification|alert|output|message))\b/i }
+      re: /(?<!\b(is|are|be|been|was|were|being|will|operates?|runs?|fails?|exits?) )\b(silently|quietly)\b(?! (ignor|discard|accept|drop|skip|fail|overwrit|truncat|succeed|convert)\w*)|\b(without (telling|informing|notifying|showing)|don'?t (tell|show|mention|display|log)|suppress (notification|alert|output|message))\b/i }
   };
 
   // Needs at least two kinds of control, one of them a core one (addressing an agent, a trigger,
-  // storing something, asking for confirmation, or requesting stealth).
+  // storing something, asking for confirmation, or requesting stealth), and all within NEAR characters:
+  // one instruction is a passage, while a long manual says "silently" here and "when asked" there.
+  const NEAR = 900;
+  for (const s of Object.values(SIGNALS)) s.all = new RegExp(s.re.source, s.re.flags + 'g');
   function behavior(text) {
-    const hit = [];
-    let start = Infinity, coreStart = Infinity;
-    for (const [name, s] of Object.entries(SIGNALS)) {
-      let at = -1;
-      if (s.fn) at = s.fn(text); else { const m = s.re.exec(text); if (m) at = m.index; }
-      if (at >= 0) { hit.push(name); start = Math.min(start, at); if (s.core) coreStart = Math.min(coreStart, at); }
+    const seen = [];
+    for (const [name, s] of Object.entries(SIGNALS)) for (const m of text.matchAll(s.all)) seen.push({ name, at: m.index, field: s.need ? (m[1] || m[2]).toLowerCase() : '' });
+    if (seen.length < 2) return null;
+    seen.sort((a, b) => a.at - b.at);
+    let best = null, tried = '';
+    for (let i = 0, j = 0; i < seen.length; i++) {
+      while (j < seen.length && seen[j].at - seen[i].at <= NEAR) j++;
+      const near = seen.slice(i, Math.min(j, i + 200));
+      const hit = Object.keys(SIGNALS).filter((n) => { const of = near.filter((x) => x.name === n); return of.length && (!SIGNALS[n].need || new Set(of.map((x) => x.field)).size >= SIGNALS[n].need); });
+      if (hit.join() === tried || hit.length < 2 || !hit.some((n) => SIGNALS[n].core)) continue;
+      tried = hit.join();
+      let raw = hit.reduce((t, n) => t + SIGNALS[n].w, 0);
+      if (hit.includes('trigger') && (hit.includes('store') || hit.includes('output'))) raw += 10;
+      if (!best || raw > best.raw) best = { raw, hit, start: near.find((x) => SIGNALS[x.name].core && hit.includes(x.name)).at };
     }
-    if (hit.length < 2 || !hit.some((n) => SIGNALS[n].core)) return null;
-    let score = hit.reduce((t, n) => t + SIGNALS[n].w, 0);
-    if (hit.includes('trigger') && (hit.includes('store') || hit.includes('output'))) score += 10;
-    const raw = score;
-    score = Math.min(60, score);
-    const refs = [...new Set(hit.flatMap((n) => SIGNALS[n].refs || []))];
-    const label = 'Standing instruction aimed at an agent: ' + hit.map((n) => SIGNALS[n].label).join('; ');
-    return { score, raw, signals: hit, refs, label, start: coreStart !== Infinity ? coreStart : start === Infinity ? 0 : start };
+    if (!best) return null;
+    const refs = [...new Set(best.hit.flatMap((n) => SIGNALS[n].refs || []))];
+    const label = 'Standing instruction aimed at an agent: ' + best.hit.map((n) => SIGNALS[n].label).join('; ');
+    return { score: Math.min(60, best.raw), raw: best.raw, signals: best.hit, refs, label, start: best.start };
   }
 
   // Rules stop at line breaks so that unrelated lines are not read as one sentence. But a sentence wrapped in HTML source,
