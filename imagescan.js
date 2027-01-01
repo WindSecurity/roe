@@ -22,25 +22,37 @@
     if (b.length - from > 16) S.addPiece(Roe.printableRuns(b.subarray(from), 20).join('\n'), { hidden: true, technique: 'data appended after the end of the image' });
   };
 
+  // The reader lost its place: show whatever text is in there, and do not call the image clean.
+  const damaged = (S, b) => {
+    S.skip('This image is damaged or incomplete, so it was not fully checked.');
+    S.addPiece(Roe.printableRuns(b, 20).join('\n'), { hidden: true, technique: 'text in a damaged image', attr: true });
+  };
+  // Compressed text is inflated one chunk at a time under a cap shared by the whole image, so a tiny file cannot use up memory.
+  const TEXT_CAP = 2 * 1024 * 1024;
+  const inflateText = (S, b, use) => S._jobs.push(async () => {
+    try { const x = await Roe.inflateZlib(b, S._left); S._left -= x.length; use(x); }
+    catch (e) { S.skip('Compressed text in this image could not be read, or was too large.'); }
+  });
+
   function png(S, b) {
-    let p = 8, end = b.length;
+    let p = 8, end = 0;
     while (p + 12 <= b.length) {
       const len = u32be(b, p), type = latin(b.subarray(p + 4, p + 8));
       const d = b.subarray(p + 8, p + 8 + len);
       const z = d.indexOf(0);
       if (type === 'tEXt' && z > 0) S.addPiece(utf8(d.subarray(z + 1)), { hidden: true, technique: 'PNG text chunk "' + latin(d.subarray(0, z)) + '"', attr: true });
-      else if (type === 'zTXt' && z > 0) S._jobs.push(Roe.inflateZlib(d.subarray(z + 2)).then((x) => S.addPiece(utf8(x), { hidden: true, technique: 'PNG compressed text chunk "' + latin(d.subarray(0, z)) + '"', attr: true })).catch(() => {}));
+      else if (type === 'zTXt' && z > 0) inflateText(S, d.subarray(z + 2), (x) => S.addPiece(utf8(x), { hidden: true, technique: 'PNG compressed text chunk "' + latin(d.subarray(0, z)) + '"', attr: true }));
       else if (type === 'iTXt' && z > 0) {
         const comp = d[z + 1]; let q = z + 3; q = d.indexOf(0, q) + 1; q = d.indexOf(0, q) + 1;
         const tail = d.subarray(q);
         const kw = latin(d.subarray(0, z));
-        if (comp) S._jobs.push(Roe.inflateZlib(tail).then((x) => S.addPiece(utf8(x), { hidden: true, technique: 'PNG text chunk "' + kw + '"', attr: true })).catch(() => {}));
-        else { const t = utf8(tail); if (kw === 'XML:com.adobe.xmp') xmp(S, t); else S.addPiece(t, { hidden: true, technique: 'PNG text chunk "' + kw + '"', attr: true }); }
+        const use = (x) => { const t = utf8(x); if (kw === 'XML:com.adobe.xmp') xmp(S, t); else S.addPiece(t, { hidden: true, technique: 'PNG text chunk "' + kw + '"', attr: true }); };
+        if (comp) inflateText(S, tail, use); else use(tail);
       } else if (type === 'eXIf') S.addPiece(Roe.printableRuns(d, 12).join('\n'), { hidden: true, technique: 'EXIF metadata', attr: true });
       p += 12 + len;
       if (type === 'IEND') { end = p; break; }
     }
-    trailing(S, b, end);
+    if (end) trailing(S, b, end); else damaged(S, b);
   }
 
   function jpeg(S, b) {
@@ -60,7 +72,7 @@
       p += 2 + len;
     }
     let e = b.length - 2; while (e > 2 && !(b[e] === 0xff && b[e + 1] === 0xd9)) e--;
-    if (e > 2) trailing(S, b, e + 2);
+    if (e > 2) trailing(S, b, e + 2); else damaged(S, b);
   }
 
   function gif(S, b) {
@@ -68,11 +80,12 @@
     if (b[10] & 0x80) p += 3 * (1 << ((b[10] & 7) + 1));
     const subs = () => { let t = ''; while (p < b.length && b[p]) { t += latin(b.subarray(p + 1, p + 1 + b[p])); p += b[p] + 1; } p++; return t; };
     while (p < b.length) {
-      if (b[p] === 0x3b) { trailing(S, b, p + 1); break; }
+      if (b[p] === 0x3b) { trailing(S, b, p + 1); return; }
       if (b[p] === 0x21) { const label = b[p + 1]; p += 2; const t = subs(); if (label === 0xfe) S.addPiece(t, { hidden: true, technique: 'GIF comment', attr: true }); }
       else if (b[p] === 0x2c) { const f = b[p + 9]; p += 10; if (f & 0x80) p += 3 * (1 << ((f & 7) + 1)); p++; subs(); }
       else break;
     }
+    damaged(S, b);
   }
 
   function webp(S, b) {
@@ -152,7 +165,7 @@
   async function pixels(S, b, mime) {
     if (typeof createImageBitmap !== 'function') return;
     let bmp;
-    try { bmp = await createImageBitmap(new Blob([b], { type: mime })); } catch (e) { S.notes.push('Could not decode the image pixels.'); return; }
+    try { bmp = await createImageBitmap(new Blob([b], { type: mime })); } catch (e) { S.skip('Could not decode the image pixels.'); return; }
     const k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height)), w = Math.max(1, Math.round(bmp.width * k)), h = Math.max(1, Math.round(bmp.height * k));
     const cv = makeCanvas(w, h), ctx = cv.getContext('2d', { willReadFrequently: true });
     ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h); ctx.drawImage(bmp, 0, 0, w, h);
@@ -168,7 +181,7 @@
       S.addFinding(f);
     }
     const ocr = await ocrEngine();
-    if (!ocr) { S.notes.push('Text inside the image pixels was not read: no OCR engine is installed (see README).'); return; }
+    if (!ocr) { S.note('Text inside the image pixels was not read: no OCR engine is installed (see README).'); return; }
     const plain = await ocr(cv).catch(() => '');
     S.addPiece(plain, { hidden: false, technique: 'text read from the image (OCR)' });
     const boosted = (await ocr(localStretch(img)).catch(() => ''));
@@ -177,10 +190,10 @@
   }
 
   async function image(S, b, fmt, mime, kind) {
-    S.kind = kind; S._jobs = [];
+    S.kind = kind; S._jobs = []; S._left = TEXT_CAP;
     if (fmt === 'png') png(S, b); else if (fmt === 'jpeg') jpeg(S, b); else if (fmt === 'gif') gif(S, b); else if (fmt === 'webp') webp(S, b);
     if (fmt !== 'png') xmp(S, latin(b.subarray(0, 200000)));
-    await Promise.all(S._jobs);
+    for (const job of S._jobs) await job();
     await pixels(S, b, mime);
   }
   H.png = (S, b) => image(S, b, 'png', 'image/png', 'PNG image');

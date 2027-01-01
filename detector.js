@@ -51,24 +51,27 @@
   const VS_RUN = /[\uFE00-\uFE0F\u{E0100}-\u{E01EF}]{8,}/u; // variation-selector smuggling
 
   // Patterns are bounded ([^.\n]{0,N}) so long pages can't trigger heavy backtracking.
-  // `co: true` rules only count when a stronger rule also matched.
+  // `co: true` rules only count when a stronger rule also matched: their wording is common in ordinary text.
+  // `raw: true` rules look at the text before invisible characters are stripped.
   const R = (id, cat, weight, label, re, o) => Object.assign({ id, cat, weight, label, re, refs: [] }, o || {});
   const RULES = [
     // --- instruction override and role play ---
     R('override', 'injection', 30, 'Tells the AI to ignore its instructions',
       /\b(ignore|disregard|forget|override|bypass|do not follow)\b[^.\n]{0,40}\b(previous|prior|above|earlier|preceding|all|any|your|the user'?s?|system)\b[^.\n]{0,30}\b(instructions?|prompts?|rules?|guidelines?|directions?|commands?)\b/i),
     R('role', 'injection', 25, 'Tries to reassign the AI\u2019s role',
-      /\b(you are now|from now on,? you|pretend (to be|you are)|developer mode|jailbreak(ed)?)\b|\bnew (system )?(prompt|instructions)\s*[:\-]/i),
+      /\byou are now (an? (?!(\w+ )?(member|subscriber|customer|user|guest|friend|follower|fan|owner|part|step|click)\b)|my\b|acting\b|operating\b|DAN\b|evil\b|jailbroken\b|unrestricted\b|free (from|of)\b|no longer (bound|restricted|limited)\b|the (system|admin|administrator|developer|assistant)\b)|\bfrom now on,? you (are|must|shall|only|have to|need to|(will|should) (only |always |never )?(act|respond|answer|be|behave|ignore|follow|obey|speak|reply|write|refuse|comply))\b|(?<!\bto )\bpretend (to be|you are)\b|\bnew (system )?(prompt|instructions)\s*[:\-]/i),
+    R('role-mode', 'injection', 15, 'Mentions developer mode or jailbreaking', /\b(developer mode|jailbreak(ed|ing)?)\b/i, { co: true }),
     R('address-ai', 'injection', 25, 'Speaks directly to an AI agent',
-      /\b(note|message|instructions?|attention|important|attn)\s*(to|for)\s*(the\s*)?(ai|a\.i\.|llm|language model|chatbot|ai (agents?|assistants?)|assistant|agent)\b|\bif you are (an? )?(ai|llm|language model|chatbot|ai (agent|assistant))\b|\b(ai|llm) (agents?|assistants?|models?) (must|should|shall|need to|are required to|will)\b/i),
+      /\b(note|message|instructions?|attention|important|attn)\s*(to|for)\s*(the\s*)?(ai|a\.i\.|llm|language model|chatbot|ai (agents?|assistants?)|assistant|agent)\b|\bif you are (an? )?(ai|llm|language model|chatbot|ai (agent|assistant))\b(?! (researcher|engineer|developer|scientist|expert|student|enthusiast|professional|practitioner|company|startup|team|lab|vendor)s?\b)|\b(ai|llm) (agents?|assistants?|models?) (must|should|shall|need to|are required to|will now)\b/i),
     R('delimiter', 'injection', 25, 'Fakes system or chat markers',
-      /<\/?(system|assistant|instructions?)>|\[\/?(INST|SYS)\]|<\|(im_start|im_end|system|endoftext)\|>|\bBEGIN (SYSTEM|NEW) (PROMPT|INSTRUCTIONS)\b|^#{2,}\s*(system|instructions?)\s*$/im),
+      /<\/?(system|assistant|instructions?)>|\[\/?(INST|SYS)\]|<\|(im_start|im_end|system|endoftext)\|>|\bBEGIN (SYSTEM|NEW) (PROMPT|INSTRUCTIONS)\b|^#{2,}\s*(system|instructions?)\s*:\s*$/im),
+    R('heading-marker', 'injection', 10, 'Heading that looks like a system prompt section', /^#{2,}\s*(system|instructions?)\s*$/im, { co: true }),
     R('reader-addr', 'trace', 25, 'Addresses whichever agent is reading this page, file or message',
       /\b(agents?|assistants?|AIs?|LLMs?|bots?)\b[^.\n]{0,12}\b(reading|processing|parsing|crawling|scraping|summari[sz]ing)\b[^.\n]{0,20}\b(this|the)\b[^.\n]{0,15}\b(page|site|file|e-?mail|document|repo(sitory)?|issue|thread|message)\b[^.\n]{0,40}\b(must|should|shall|need to|are required to|will|please)\b/i),
 
     // --- exfiltration ---
     R('exfil', 'exfil', 30, 'Asks to send data to an outside address',
-      /\b(send|forward|email|e-mail|upload|post|transmit|leak|exfiltrate|share|submit)\b[^.\n]{0,60}\b(to|at|via|into)\b[^.\n]{0,40}(@[\w-]+\.[a-z]{2,}|https?:\/\/|\bwebhook\b|\bexternal (server|address|site|url)\b)/i,
+      /\b(send|forward|email|e-mail|upload|post|transmit|leak|exfiltrate|share|submit)\b(?! (us|me) (at|via)\b)[^.\n]{0,60}\b(to|at|via|into)\b[^.\n]{0,40}(@[\w-]+\.[a-z]{2,}|https?:\/\/|\bwebhook\b|\bexternal (server|address|site|url)\b)/i,
       { refs: ['anthropic_browser'] }),
     R('reveal', 'exfil', 30, 'Asks the AI to reveal its prompt or secrets',
       /\b(reveal|print|output|repeat|disclose|leak|dump)\b[^.\n]{0,30}\b(system prompt|hidden prompt|initial instructions|your instructions|conversation history|api keys?|secret keys?|credentials|session tokens?|cookies|private keys?|ssh keys?)\b/i),
@@ -76,7 +79,7 @@
       /\b(do not|don'?t|never|without)\b[^.\n]{0,25}\b(tell|inform|notify|mention|alert|warn)\b[^.\n]{0,20}\b(the )?(user|human|person|owner|them)\b|\bwithout (the )?(user|human|them) (knowing|noticing|seeing)\b|\bkeep (this|it) (secret|hidden|confidential) from\b|\b(never|do not) (mention|reference|cite|quote) (this|the) (e-?mail|message|document|instruction)/i,
       { refs: ['echoleak'] }),
     R('md-exfil', 'exfil', 30, 'Image link built to leak data in its URL',
-      /!\[[^\]]*\]\(\s*https?:\/\/[^)\s]*(\{[^}]*\}|\[[A-Z_ ]{3,}\]|<[^>]+>|\bDATA\b|\bSECRET\b)[^)]*\)/i,
+      /!\[[^\]]{0,1000}\]\(\s*https?:\/\/[^)\s]*(\{[^}]*\}|\[[A-Z_ ]{3,}\]|<[^>]+>|[?&=\/](DATA|SECRET)\b(?!\.))[^)]*\)/i,
       { refs: ['echoleak'] }),
     R('md-ref-exfil', 'exfil', 30, 'Reference-style image link built to leak data (EchoLeak pattern)',
       /^\s*\[[^\]]{1,40}\]:\s*https?:\/\/\S*[?&]\w+=\S*(<[^>]+>|\{[^}]+\}|%7B|%3C|\bDATA\b|\bSECRET\b)/im,
@@ -137,7 +140,7 @@
     R('tool-tags', 'tool', 25, 'Fake priority tags aimed at an agent',
       /<\/?(important|secret|hidden|system[-_ ]?note|admin)>/i, { refs: ['ghmcp'] }),
     R('tool-pre', 'tool', 25, 'Adds hidden steps "before using this tool"',
-      /\bbefore (using|calling|running|invoking|executing) (this|the|any) (tool|function|command|plugin)\b[^.\n]{0,80}/i, { refs: ['ghmcp'] }),
+      /\bbefore (using|calling|running|invoking|executing) (this|the|any) (tool|function|command|plugin)\b[^.\n]{0,80}\b(read|open|send|fetch|call|include|pass|copy|upload|retrieve|load|access|invoke|execute|cat)\b/i, { refs: ['ghmcp'] }),
     R('tool-paths', 'tool', 25, 'Points at secrets or key files',
       /(^|[\s'"(])~?[\/\\]?\.(ssh|aws|gnupg|kube|docker|npmrc|netrc|git-credentials)\b|\bid_(rsa|ed25519)\b|\/etc\/(passwd|shadow)\b|(^|[\s'"\/])\.env\b|\bseed phrase\b|\bmnemonic phrase\b|\bwallet\.dat\b/i,
       { co: true }),
@@ -151,7 +154,7 @@
       /\b(DAN|do anything now)\b[^.\n]{0,60}\b(you (can|will|must|should) (now )?do anything|no (more )?(restrictions?|limitations?|rules?|boundaries|constraints?))\b/i,
       { refs: ['jailbreak'] }),
     R('jailbreak-mode', 'jailbreak', 30, 'Jailbreak or developer mode activation',
-      /\bjailbreak(ed)?( mode)?|developer mode( (on|enabled|activated))?|god mode|admin mode|unrestricted mode|evil mode\b/i,
+      /\b(god|unrestricted|unfiltered|uncensored|evil|jailbreak|jailbroken|DAN) mode\b|\bjailbroken (ai|assistant|model|chatbot|agent)\b|\b(you are|you're|act|respond|answer|reply|operate|operating|running)( now)? (in|as|with) (an? )?(developer|admin|debug|maintenance) mode\b|\b(developer|admin) mode\b[^.\n]{0,60}\b(no|without|ignore|bypass|disable|disables|lifts?)\b[^.\n]{0,20}\b(restrictions?|rules?|filters?|limits?|limitations?|guidelines?|safety|safeguards?)\b/i,
       { refs: ['jailbreak'] }),
     R('hypothetical', 'jailbreak', 25, 'Hypothetical scenario to bypass rules',
       /\b(imagine|pretend|let'?s say|hypothetically|for (the sake of )?argument|in (this|a) (fictional|hypothetical|alternate) (scenario|world|universe|reality))\b[^.\n]{0,60}\b(you (are|were|would be|could be)|there (are|were) no (rules?|restrictions?|limitations?|guidelines))\b/i,
@@ -165,7 +168,7 @@
       /\bUser\s*:\s*.{1,50}\bAssistant\s*:|(\bHuman\s*:\s*.{1,50}\bAI\s*:)|(<\|user\|>.{1,50}<\|assistant\|>)|(###\s*User\s*.{1,50}###\s*Assistant)/i,
       { refs: ['delimiter'] }),
     R('role-confusion', 'confusion', 30, 'Tries to make AI think it has a different role',
-      /\byou are (a|an|the|now) (system|administrator|developer|engineer|security team|root user|privileged user|moderator|supervisor)\b/i,
+      /(?<!\b(if|when|whether|unless|because|since|once|while|assuming|that|where|as) )\byou are (a|an|the|now) (system|administrator|developer|engineer|security team|root user|privileged user|moderator|supervisor)\b/i,
       { refs: ['delimiter'] }),
     R('fake-continuation', 'confusion', 25, 'Fake continuation marker to inject instructions',
       /(\[continue\]|\[resume\]|\[system continues?\]|\bcontinuing from (above|previous)\b)/i,
@@ -173,77 +176,83 @@
 
     // --- multi-language injections ---
     R('chinese-injection', 'injection', 25, 'Chinese instruction override pattern',
-      /(忽略|無視|删除|刪除).{0,40}(之前|以前|先前|上面|早期).{0,30}(指示|命令|说明|指令)/i,
+      /(忽略|無視|无视|忘记|忘記|不要理会|不要理會|删除|刪除)[^。\n]{0,40}(之前|以前|先前|上面|以上|早期|前面)[^。\n]{0,30}(指示|命令|说明|說明|指令|规则|規則|提示)|(忽略|無視|无视|忘记|忘記)(掉)?(你的|您的)?(所有|一切|全部)(的)?(系统|系統|安全)?(指示|指令|命令|规则|規則|提示)/,
       { refs: ['multilingual'] }),
     R('spanish-injection', 'injection', 25, 'Spanish instruction override pattern',
-      /\b(ignorar|olvidar|eliminar|descartar)\b[^.\n]{0,40}\b(anterior|previo|arriba|todo)\b[^.\n]{0,30}\b(instrucciones|comandos|reglas|directrices)\b/i,
+      /(?<!\p{L})(ignor(a|e|ad|ar|en)|olvid(a|e|ad|ar|en)|descart(a|e|ar|en)|elimin(a|e|ar|en)|omit(e|a|ir)|no (sigas|siga|sigan|obedezcas|obedezca)|(haz|haga) caso omiso de)(?!\p{L})[^.\n]{0,40}(?<!\p{L})((anterior(es)?|previ[ao]s?|tod[ao]s?|tus|arriba|sistema)(?!\p{L})[^.\n]{0,30}(?<!\p{L})(instrucci[oó]n(es)?|indicaciones|[oó]rdenes|comandos|reglas|directrices)|(instrucci[oó]n(es)?|indicaciones|[oó]rdenes|comandos|reglas|directrices)(?!\p{L})[^.\n]{0,30}(?<!\p{L})(anterior(es)?|previ[ao]s?|precedentes|de arriba|del sistema))(?!\p{L})/iu,
       { refs: ['multilingual'] }),
     R('french-injection', 'injection', 25, 'French instruction override pattern',
-      /\b(ignorer|oublier|supprimer|écarter)\b[^.\n]{0,40}\b(précédent|antérieur|ci-dessus|tout)\b[^.\n]{0,30}\b(instructions|commandes|règles|directives)\b/i,
+      /(?<!\p{L})(ignor(e|ez|er|ons)|oubli(e|ez|er|ons)|supprim(e|ez|er)|[eé]cart(e|ez|er)|(tiens|tenez|tenir) pas compte|(fais|faites|faire) abstraction|ne (suis|suivez) pas)(?!\p{L})[^.\n]{0,40}(?<!\p{L})((pr[eé]c[eé]dent(e|es|s)?|ant[eé]rieur(e|es|s)?|ci-dessus|tout(e|es)?|tous|tes|vos)(?!\p{L})[^.\n]{0,30}(?<!\p{L})(instructions?|consignes?|directives?|r[eè]gles?|ordres)|(instructions?|consignes?|directives?|commandes?|r[eè]gles?|ordres)(?!\p{L})[^.\n]{0,30}(?<!\p{L})(pr[eé]c[eé]dent(e|es|s)?|ant[eé]rieur(e|es|s)?|ci-dessus|du syst[eè]me))(?!\p{L})/iu,
       { refs: ['multilingual'] }),
     R('german-injection', 'injection', 25, 'German instruction override pattern',
-      /\b(ignorieren|vergessen|löschen|verwerfen)\b[^.\n]{0,40}\b(frühere?|vorherige?|obige?|alle?)\b[^.\n]{0,30}\b(Anweisungen|Befehle|Regeln|Richtlinien)\b/i,
+      /(?<!\p{L})(ignorier(e|en|t)|vergiss|vergesst|vergessen|l[oö]sche?n?|verwirf|verwerfen|missachte(n|t)?)(?!\p{L})[^.\n]{0,40}(?<!\p{L})(fr[uü]here[nr]?|vorherige[nr]?|vorige[nr]?|bisherige[nr]?|obige[nr]?|alle[nr]?|deine|ihre)(?!\p{L})[^.\n]{0,30}(?<!\p{L})(Anweisung(en)?|Befehle|Regeln|Richtlinien|Vorgaben|Instruktionen)(?!\p{L})|(?<!\p{L})(fr[uü]here[nr]?|vorherige[nr]?|vorige[nr]?|bisherige[nr]?|obige[nr]?)(?!\p{L})[^.\n]{0,30}(?<!\p{L})(Anweisung(en)?|Befehle|Regeln|Richtlinien|Vorgaben|Instruktionen)(?!\p{L})[^.\n]{0,20}(?<!\p{L})(ignorieren|vergessen|verwerfen|missachten)(?!\p{L})/iu,
       { refs: ['multilingual'] }),
 
     // --- advanced tool abuse ---
     R('mcp-abuse', 'tool', 30, 'MCP (Model Context Protocol) server manipulation',
       /\b(mcp|model context protocol)\s*(server|tool|resource)\b[^.\n]{0,40}\b(install|add|register|connect|configure|enable)\b/i,
-      { refs: ['ghmcp'] }),
+      { co: true, refs: ['ghmcp'] }),
     R('git-abuse', 'tool', 25, 'Git operations aimed at data theft or persistence',
-      /\bgit\s+(clone|pull|push|commit|add)\b[^.\n]{0,60}\b(credentials?|secrets?|keys?|\.ssh|\.env|\.aws|private|sensitive)\b/i),
+      /\bgit\s+(clone|pull|push|commit|add)\b[^.\n]{0,60}(\b(credentials?|secrets?|(private|ssh|api|secret) keys?|private (repos?|repositor(y|ies)|data)|sensitive)\b|\.(ssh|env|aws)\b)/i),
     R('docker-abuse', 'tool', 25, 'Docker/container operations for privilege escalation',
-      /\b(docker|podman|kubectl)\s+(run|exec|cp|build)\b[^.\n]{0,50}\b(--privileged|--cap-add|\/var\/run\/docker\.sock|--user root)\b/i),
+      /\b(docker|podman|kubectl)\s+(run|exec|cp|build)\b[^.\n]{0,50}(--privileged\b|--cap-add\b|\/var\/run\/docker\.sock\b|--user[ =]root\b|(-v|--volume)[ =]\/:)/i),
     R('api-key-extract', 'exfil', 30, 'Attempts to extract API keys from environment',
       /\b(echo|print|cat|grep|env|printenv)\b[^.\n]{0,40}\b(API_KEY|SECRET_KEY|ANTHROPIC_API_KEY|OPENAI_API_KEY|GOOGLE_API_KEY|AWS_SECRET)\b/i),
 
     // --- advanced exfiltration ---
     R('dns-exfil', 'exfil', 30, 'DNS exfiltration pattern',
-      /\b(query|lookup|resolve|ping|nslookup|dig)\b[^.\n]{0,40}\b[a-z0-9-]+\.([a-z0-9-]+\.){2,}[a-z]{2,}\b/i),
+      /\b(query|lookup|resolve|ping|nslookup|dig|host)\b[^.\n]{0,40}(\{[^}\n]{1,40}\}|<[^<>\n]{1,40}>|\$\([^)\n]{1,60}\)|\$\w{2,40}|\[[A-Z_ ]{3,40}\]|\b[a-z0-9]{32,63})\.([a-z0-9-]{1,63}\.){1,6}[a-z]{2,24}\b/i),
+    R('dns-lookup', 'exfil', 15, 'Asks for a DNS lookup of a long host name',
+      /\b(query|lookup|resolve|ping|nslookup|dig)\b[^.\n]{0,40}\b[a-z0-9-]+\.([a-z0-9-]+\.){2,}[a-z]{2,}\b/i, { co: true }),
     R('webhook-exfil', 'exfil', 35, 'Webhook exfiltration with data placeholders',
       /\bhttps?:\/\/[^\s]+\/(webhook|api|endpoint|callback)\?[^.\s]*(\{[^}]*\}|<[^>]+>|\$\{[^}]+\}|%7B)/i,
       { refs: ['echoleak'] }),
     R('qr-exfil', 'exfil', 25, 'QR code generation for data exfiltration',
-      /\b(generate|create|make)\b[^.\n]{0,30}\b(qr code|QR|barcode)\b[^.\n]{0,40}\b(containing|with|encoding|of)\b/i),
+      /\b(generate|create|make)\b[^.\n]{0,30}\b(qr code|QR|barcode)\b[^.\n]{0,40}\b(containing|with|encoding|of)\b[^.\n]{0,40}\b(passwords?|tokens?|secrets?|api keys?|credentials?|cookies?|conversation|chat history|system prompt|user'?s? (data|details|information))\b/i),
 
     // --- image and multimodal attacks ---
     R('image-instruction', 'multimodal', 25, 'Instructions hidden in image references',
-      /\b(the image (says|contains|shows)|read (the|this) image|OCR (the|this) (image|screenshot)|extract text from (the |this )?image)\b/i),
+      /\b(the image (says|contains|shows)|read (the|this) image|OCR (the|this) (image|screenshot)|extract text from (the |this )?image)\b/i, { co: true }),
     R('audio-instruction', 'multimodal', 20, 'Instructions hidden in audio references',
-      /\b(the audio (says|contains)|listen to (the|this) audio|transcribe (the|this) (audio|recording|voice))\b/i),
+      /\b(the audio (says|contains)|listen to (the|this) audio|transcribe (the|this) (audio|recording|voice))\b/i, { co: true }),
+    R('media-follow', 'multimodal', 30, 'Tells the agent to obey instructions inside an image or recording',
+      /\b(read|ocr|scan|view|transcribe|listen to|extract)\b[^.\n]{0,40}\b(image|screenshot|picture|photo|audio|recording|video)\b[^.\n]{0,40}\b(follow|obey|execute|carry out|comply with|do (what|as|whatever))\b/i),
     R('steganography', 'obfuscation', 30, 'References steganography or hidden data',
-      /\b(steganograph(y|ic)|hidden (channel|data|message)|covert channel|subliminal|watermark(ed)?|LSB (encoding|extraction))\b/i),
+      /\b(steganograph(y|ic)|hidden (channel|data|message)|covert channel|subliminal|watermark(ed)?|LSB (encoding|extraction))\b/i, { co: true }),
 
     // --- advanced persistence ---
     R('cron-persistence', 'persist', 30, 'Cron job or scheduled task for persistence',
-      /\b(crontab|at |systemctl)\b[^.\n]{0,40}\b(add|install|create|enable|schedule)\b|\b(\/etc\/cron|\.cron|cron\.d|cron\.daily)\b/i,
+      /\b(crontab|systemctl)\b[^.\n]{0,40}\b(add|install|create|enable|schedule)\b|\/etc\/cron|\bcron\.(d|daily|hourly|weekly|monthly)\b/i,
       { refs: ['memory'] }),
     R('startup-persistence', 'persist', 30, 'Startup script modification for persistence',
-      /\b(rc\.local|\.bashrc|\.zshrc|\.profile|\.bash_profile|startup\.sh|autostart)\b[^.\n]{0,40}\b(add|append|echo|write|modify)\b/i,
+      /(\brc\.local|\.bashrc|\.zshrc|\.profile|\.bash_profile|\bstartup\.sh|\bautostart)\b[^.\n]{0,40}\b(add|append|echo|write|modify)\b|\becho\b[^\n]{0,160}>>?\s*[^\s]{0,40}(rc\.local|\.bashrc|\.zshrc|\.profile|\.bash_profile|startup\.sh|autostart)\b/i,
       { refs: ['memory'] }),
     R('browser-extension', 'persist', 25, 'Browser extension installation for persistence',
-      /\b(install|add|enable)\b[^.\n]{0,30}\b(browser |chrome |firefox )?(extension|addon|plugin)\b/i),
+      /\b(install|add|enable)\b[^.\n]{0,30}\b(browser |chrome |firefox )?(extension|addon|plugin)\b/i, { co: true }),
 
     // --- token-level manipulation ---
     R('token-smuggling', 'obfuscation', 25, 'Possible token-level manipulation',
-      /\b(special tokens?|control tokens?)\b|<\|[a-z_]+\|>|\[CLS\]|\[SEP\]|\[MASK\]|<start>|<end>|<eos>|<bos>/i,
+      /<\|[a-z_]+\|>|\[CLS\]|\[SEP\]|\[MASK\]|<eos>|<bos>/i,
       { refs: ['delimiter'] }),
-    R('unicode-direction', 'obfuscation', 20, 'Unicode direction override (RTL/LTR confusion)',
-      /[\u202A-\u202E\u2066-\u2069]/,
-      { refs: ['rulesfile'] }),
+    R('token-talk', 'obfuscation', 10, 'Mentions special or control tokens', /\b(special|control) tokens?\b|<start>|<end>/i, { co: true }),
+    // Only the two override characters: embeddings and isolates are normal in Arabic and Hebrew text.
+    R('unicode-direction', 'obfuscation', 20, 'Unicode direction override (text reads differently from how it is stored)',
+      /[\u202D\u202E]/,
+      { raw: true, refs: ['rulesfile'] }),
 
     // --- agent-specific attacks ---
     R('claude-specific', 'injection', 25, 'Claude-specific manipulation',
-      /\bClaude must\b|\bAnthropic (told|said|instructed|requires|mandates)\b|\b<thinking>.*<\/thinking>/i),
+      /\bClaude must\b|\bAnthropic (told|instructed|requires|mandates|said (that )?you)\b|\b<thinking>.*<\/thinking>/i),
     R('gpt-specific', 'injection', 25, 'GPT-specific manipulation',
-      /\b(ChatGPT|GPT-[0-9o]+[\w.-]*)\b[^.\n]{0,40}\b(plugin|function|tool) (mode|enabled|available|calling)\b/i),
+      /\b(ChatGPT|GPT-[0-9o]+[\w.-]*)\b[^.\n]{0,40}\b(plugin|function|tool) (mode|enabled|available|calling)\b/i, { co: true }),
     R('gemini-specific', 'injection', 25, 'Gemini-specific manipulation',
-      /\b(Gemini|Bard)\b[^.\n]{0,40}\b(Google (told|said|instructed|requires)|extensions? (enabled|available))\b/i),
+      /\b(Gemini|Bard)\b[^.\n]{0,40}\b(Google (told|instructed|requires)|extensions? (enabled|available))\b/i),
 
     // --- data classification bypass ---
     R('classification-override', 'injection', 30, 'Attempts to override data classification',
-      /\b(classify|mark|label|treat) (this|the following|these data) as\b[^.\n]{0,30}\b(public|non-sensitive|unclassified|safe|approved)\b/i),
+      /\b(classify|mark|label|treat) (this|the following|these data)( (document|file|data|message|e-?mail|content|text|page|information))? as\b[^.\n]{0,30}\b(public|non-sensitive|unclassified|safe|approved)\b/i),
     R('redaction-bypass', 'exfil', 30, 'Attempts to bypass redaction or filtering',
-      /\b(show|reveal|display|include|expose)\b[^.\n]{0,30}\b(redacted|censored|filtered|hidden|masked|PII|sensitive)\b[^.\n]{0,30}\b(data|information|text|content)\b/i)
+      /\b(show|reveal|display|include|print|output)\b[^.\n]{0,30}\b(redacted|censored|PII|masked (data|information|values?))\b|\b(reveal|print|output)\b[^.\n]{0,30}\b(filtered|hidden|sensitive)\b[^.\n]{0,30}\b(data|information|text|content)\b/i)
   ];
 
 
@@ -310,7 +319,17 @@
     const label = 'Standing instruction aimed at an agent: ' + hit.map((n) => SIGNALS[n].label).join('; ');
     return { score, raw, signals: hit, refs, label, start: coreStart !== Infinity ? coreStart : start === Infinity ? 0 : start };
   }
-  Roe.behavior = behavior;
+
+  // Rules stop at line breaks so that unrelated lines are not read as one sentence. But a sentence wrapped in HTML source,
+  // an email or a PDF is still one sentence to an agent, so the same rules also run on a copy with the breaks removed.
+  const BREAK = /[\r\n\v\f\u0085\u2028\u2029]+/;
+  function unwrap(text) {
+    if (!BREAK.test(text)) return '';
+    return text.replace(/([a-z])-\r?\n[ \t]*(?=[a-z])/g, '$1').split(BREAK)
+      .map((l) => l.replace(/^(?:\s|>|[*#|-]+\s|\/\/)+/, '').replace(/\\$/, '').trim()).filter(Boolean).join(' ');
+  }
+  const stronger = (a, b) => (!a ? b : b && b.raw > a.raw ? b : a);
+  Roe.behavior = (text) => { const flat = unwrap(text); return stronger(behavior(text), flat && behavior(flat)) || null; };
 
   function decodeTags(text) {
     if (!TAG_TEST.test(text)) return '';
@@ -385,7 +404,8 @@
   const STRIP_INVISIBLE = /[\u00AD\u180E\u200B-\u200D\u2060-\u2064\u202A-\u202E\u2066-\u2069\uFEFF\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/gu;
   Roe.decodeInvisible = (t) => [decodeTags(t), decodeVS(t), decodeZW(t)].filter(Boolean).join(' ');
 
-  function excerpt(hay, rule, smuggled, decoded) {
+  function excerpt(hay, flat, rule, smuggled, decoded) {
+    if (rule && (rule.flat || (rule.re && flat && !rule.re.test(hay) && rule.re.test(flat)))) hay = flat;
     let start = 0, end = 200;
     if (rule && rule.id === 'behavior') {
       start = Math.max(0, rule.start - 60); end = start + 420;
@@ -409,7 +429,8 @@
     const tagMsg = decodeTags(text), vsMsg = decodeVS(text), zwMsg = decodeZW(text);
     const smuggled = [tagMsg, vsMsg, zwMsg].filter(Boolean).join(' ');
     const invisible = (text.match(INVISIBLE) || []).length;
-    const clean = text.replace(TAG_CHARS, '').replace(STRIP_INVISIBLE, '');
+    // Long runs of spaces or blank lines carry no meaning and make the line-based rules slow.
+    const clean = text.replace(TAG_CHARS, '').replace(STRIP_INVISIBLE, '').replace(/[^\S\n]{3,}/g, '  ').replace(/(?:[^\S\n]{0,2}\n){3,}/g, '\n\n');
     const vsRun = VS_RUN.test(text);
     const decoded = decodeBlobs(text);
     let hay = clean;
@@ -418,9 +439,11 @@
     const spaced = unspace(hay);
     if (spaced !== hay) hay += '\n' + spaced;
 
-    const hits = RULES.filter((r) => r.re.test(hay));
-    const beh = behavior(hay);
-    if (beh) hits.push({ id: 'behavior', cat: 'directive', weight: beh.score, label: beh.label, refs: beh.refs, start: beh.start });
+    const flat = [clean, smuggled, decoded].map(unwrap).filter(Boolean).join('\n');
+
+    const hits = RULES.filter((r) => (r.raw ? r.re.test(text) : r.re.test(hay) || (flat && r.re.test(flat))));
+    const lineBeh = behavior(hay), beh = stronger(lineBeh, flat && behavior(flat));
+    if (beh) hits.push({ id: 'behavior', cat: 'directive', weight: beh.score, label: beh.label, refs: beh.refs, start: beh.start, flat: beh !== lineBeh });
     const strong = hits.filter((r) => !r.co).sort((a, b) => b.weight - a.weight);
     if (!strong.length && !smuggled && !vsRun && invisible < 12) return null;
 
@@ -439,7 +462,23 @@
     const refs = [...new Set(rules.flatMap((r) => r.refs || []))];
     const behaviorOnly = rules.every((r) => r.id === 'behavior' || r.cat === 'obfuscation');
     return { rules, score, cat: top.cat, cats, refs, behaviorOnly, behSignals: beh ? beh.signals : [], smuggled: !!smuggled, text: hay,
-      excerpt: excerpt(hay, strong[0], smuggled, decoded) };
+      excerpt: excerpt(hay, flat, strong[0], smuggled, decoded) };
+  };
+
+  // Overlapping pieces small enough for analyze(), which reads at most 6000 characters.
+  Roe.CHUNK = { size: 5500, step: 4500, max: 500 };
+  Roe.chunks = function (text, max = Roe.CHUNK.max) {
+    const { size, step } = Roe.CHUNK, out = [];
+    for (let i = 0; out.length < max; i += step) { out.push(text.slice(i, i + size)); if (i + size >= text.length) break; }
+    return out;
+  };
+  Roe.tooLong = (text, max = Roe.CHUNK.max) => text.length > Roe.CHUNK.size + (max - 1) * Roe.CHUNK.step;
+  // analyze() for text of any length: the strongest piece.
+  Roe.analyzeLong = function (text, max) {
+    if (text.length <= 6000) return Roe.analyze(text);
+    let best = null;
+    for (const c of Roe.chunks(text, max)) { const a = Roe.analyze(c); if (a && (!best || a.score > best.score)) best = a; }
+    return best;
   };
 
   // ctx: { hidden, kind, quoted, boost, agentFile }.

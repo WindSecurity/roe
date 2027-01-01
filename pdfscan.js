@@ -26,9 +26,10 @@
       S.flush(props, 'properties');
 
       const pages = Math.min(doc.numPages, 150);
-      if (doc.numPages > pages) S.notes.push('Only the first ' + pages + ' of ' + doc.numPages + ' pages were scanned.');
+      if (doc.numPages > pages) S.skip('Only the first ' + pages + ' of ' + doc.numPages + ' pages were scanned.');
       let chars = 0;
-      for (let p = 1; p <= pages && chars < 500000; p++) {
+      for (let p = 1; p <= pages; p++) {
+        if (chars >= 500000) { S.skip('Very long document: only the first ' + (p - 1) + ' pages were scanned.'); break; }
         const page = await doc.getPage(p);
         const view = page.view, where = 'page ' + p;
         // which strings are drawn in white or in the invisible render mode (found through the drawing operators)
@@ -84,8 +85,8 @@
       // embedded files
       try {
         const att = await doc.getAttachments();
-        for (const k of Object.keys(att || {})) { S.notes.push('Embedded file: ' + att[k].filename); await S.scanInto(att[k].filename, att[k].content); }
-      } catch (e) { /* none */ }
+        for (const k of Object.keys(att || {})) { S.note('Embedded file: ' + att[k].filename, 'Contains an embedded file.'); await S.scanInto(att[k].filename, att[k].content); }
+      } catch (e) { S.skip('Could not read the files embedded in this document.'); }
     } finally { try { await doc.destroy(); } catch (e) { /* ignore */ } }
   };
 })();

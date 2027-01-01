@@ -159,6 +159,7 @@ function render(settings, data) {
   }
   findings.sort((a, b) => RANK[a.level] - RANK[b.level] || Number(b.hidden) - Number(a.hidden));
   const strong = findings.filter((f) => f.level !== 'low');
+  const partial = frames.some(([, rep]) => rep.partial);
   const activeStrong = strong.filter((f) => !f.sanitized && !f.gone);
   const weak = findings.filter((f) => f.level === 'low');
   const removedCount = findings.filter((f) => f.sanitized || f.gone).length;
@@ -183,11 +184,12 @@ function render(settings, data) {
       el('h2', '', activeStrong.length + (activeStrong.length === 1 ? ' possible attack on an AI agent found' : ' possible attacks on an AI agent found')),
       el('p', '', (nHidden ? nHidden + ' of ' + activeStrong.length + ' are hidden from you but readable by an agent.' : 'They are visible on the page.') +
         (removedCount ? ' ' + removedCount + ' removed from the page.' : '') +
+        (partial ? ' The page is very large, so part of it was not checked.' : '') +
         (anth ? ' ' + anth + ' match attacks Anthropic has written about.' : ''))
     );
   } else {
-    v.append(el('h2', '', removedCount ? removedCount + ' hidden item' + (removedCount === 1 ? '' : 's') + ' removed from this page' : 'No attack signals found'),
-      el('p', '', removedCount ? 'The text is gone from the page DOM. Roe keeps the evidence below so you can still copy it.' : 'Roe matches known patterns only, so this does not prove the page is safe.'));
+    v.append(el('h2', '', removedCount ? removedCount + ' hidden item' + (removedCount === 1 ? '' : 's') + ' removed from this page' : partial ? 'This page was only partly checked' : 'No attack signals found'),
+      el('p', '', removedCount ? 'The text is gone from the page DOM. Roe keeps the evidence below so you can still copy it.' + (partial ? ' The page is very large, so part of it was not checked.' : '') : partial ? 'It is very large. Roe found no attack signals in the part it read, and did not read the rest.' : 'Roe matches known patterns only, so this does not prove the page is safe.'));
   }
   add(v);
 
@@ -328,7 +330,7 @@ function render(settings, data) {
     dls.slice(0, 5).forEach((d) => {
       const n = d.findings.filter((f) => f.level !== 'low').length;
       const li = el('li');
-      const a = el('button', 'link', d.name + (d.error ? ' (not scanned)' : n ? ' (' + n + ' flagged)' : ' (clean)'));
+      const a = el('button', 'link', d.name + (d.error ? ' (not scanned)' : n ? ' (' + n + ' flagged)' : d.complete === false ? ' (not fully checked)' : ' (no signals found)'));
       a.addEventListener('click', () => chrome.tabs.create({ url: chrome.runtime.getURL('scan.html#dl=' + d.id) }));
       li.append(a); ul.append(li);
     });

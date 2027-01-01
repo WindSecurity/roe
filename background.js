@@ -145,11 +145,11 @@ const SKIP_DL = /\.(mp[34]|m4a|mov|avi|mkv|webm|iso|dmg|exe|msi|apk|deb|rpm|torr
 const fileUrl = (p) => (p.startsWith('/') ? 'file://' + encodeURI(p) : 'file:///' + encodeURI(p.replace(/\\/g, '/')));
 async function scanDownload(item) {
   const name = item.filename.split(/[\\/]/).pop();
-  const rec = { id: item.id, name, at: Date.now(), kind: '', findings: [], notes: [], error: '' };
+  const rec = { id: item.id, name, at: Date.now(), kind: '', findings: [], notes: [], complete: true, error: '' };
   try {
     const r = await offScan(fileUrl(item.filename), name, 40 * 1024 * 1024);
     if (!r || !r.ok) rec.error = /Failed to fetch|NetworkError/i.test((r && r.error) || '') ? 'file-access' : ((r && r.error) || 'unreadable');
-    else { rec.kind = r.res.kind; rec.notes = r.res.notes.slice(0, 6); rec.findings = r.res.findings.slice(0, 25); }
+    else { rec.kind = r.res.kind; rec.complete = r.res.complete; rec.notes = r.res.notes.slice(0, 6); rec.findings = r.res.findings.slice(0, 25); }
   } catch (e) { rec.error = 'unreadable'; }
   const { downloadScans = [] } = await chrome.storage.local.get('downloadScans');
   await chrome.storage.local.set({ downloadScans: [rec, ...downloadScans.filter((x) => x.id !== rec.id)].slice(0, 25) });

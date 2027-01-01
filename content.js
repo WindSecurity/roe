@@ -4,9 +4,10 @@
   if (!self.Roe || !self.Roe.surface || !self.Roe.analyze || !self.Roe.pageSinks || !self.Roe.exposure || !document.documentElement || window.__roeLoaded) return;
   window.__roeLoaded = true;
 
-  const { analyze, behavior, normName, linkFileName, rate, intentSinks, pageSinks, linkSinks, stripInvisible, surface, githubTarget, rawMarkdownHidden, REFS } = Roe;
+  const { analyze, analyzeLong, tooLong, behavior, normName, linkFileName, rate, intentSinks, pageSinks, linkSinks, stripInvisible, surface, githubTarget, rawMarkdownHidden, REFS } = Roe;
   const MAX_NODES = 30000;
-  const SKIP = new Set(['SCRIPT', 'STYLE', 'TEXTAREA', 'TITLE']);   // the tab title is checked on its own
+  const MAX_CHUNKS = 100;       // about 450,000 characters per piece of text, so one huge node cannot freeze the page
+  const SKIP = new Set(['SCRIPT', 'STYLE', 'TITLE']);   // the tab title is checked on its own
   const ATTR_SELECTOR = '[alt],[title],[aria-label],[aria-description],[placeholder],input[type=hidden][value],meta[content]';
   const ATTRS = ['alt', 'title', 'aria-label', 'aria-description', 'placeholder', 'value', 'content'];
   const FLAG = '#B00B3A';
@@ -29,6 +30,15 @@
   const revealed = new Map();    // element -> original style attribute
   let timer = 0;
   let lastSinks = [], lastExposure = {};
+  let partial = false;           // the last scan hit a size limit, so "nothing found" is not the whole story
+  const analyzed = new WeakMap();   // text node -> { v, a }: rescans only re-read text that changed
+  const analyzeNode = (n) => {
+    const v = n.nodeValue, hit = analyzed.get(n);
+    if (hit && hit.v === v) return hit.a;
+    const a = analyzeLong(v, MAX_CHUNKS);
+    analyzed.set(n, { v, a });
+    return a;
+  };
 
   // ---------- helpers ----------
   const hash = (s) => { let h = 5381; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0; return 'f' + (h >>> 0).toString(36); };
@@ -110,7 +120,10 @@
     outlined.clear();
   }
 
+  // Text in a <textarea> is a form value: clearing it would change what the person submits.
+  const inForm = (ref) => !!(ref.node && ref.node.parentNode && ref.node.parentNode.nodeName === 'TEXTAREA');
   function sanitize(f, ref) {
+    if (inForm(ref)) return false;
     try {
       if (f.kind === 'comment') ref.node.remove();
       else if (f.kind === 'text') ref.node.nodeValue = ref.stripOnly ? stripInvisible(ref.node.nodeValue) : '';
@@ -301,6 +314,7 @@
       const f = makeFinding(a, ctx, kind, where, sinks);
       if (!f || seen.has(f.id)) return null;
       f.canReveal = f.canReveal && !!ref.el;
+      if (inForm(ref)) f.removable = false;
       seen.add(f.id);
       ref.stripOnly = kind === 'text' && !ctx.hidden && a.smuggled;
       refs.set(f.id, ref);
@@ -326,12 +340,12 @@
 
     // 1. text nodes and HTML comments
     const CHANNEL = ['email', 'chat', 'aichat'].includes(SURFACE.id);   // compose boxes hold the user's own words
-    const walker = document.createTreeWalker(document.documentElement, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_COMMENT, {
+    const walker = document.createTreeWalker(document, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_COMMENT, {
       acceptNode(n) {
         if (n.nodeValue.length < 3) return NodeFilter.FILTER_REJECT;
         if (n.nodeType === 3 && n.parentNode) {
           if (SKIP.has(n.parentNode.nodeName)) return NodeFilter.FILTER_REJECT;
-          if (CHANNEL && n.parentElement && n.parentElement.closest('[contenteditable="true"],[role="textbox"]')) return NodeFilter.FILTER_REJECT;
+          if (CHANNEL && n.parentElement && n.parentElement.closest('textarea,[contenteditable="true"],[role="textbox"]')) return NodeFilter.FILTER_REJECT;
         }
         return NodeFilter.FILTER_ACCEPT;
       }
@@ -344,24 +358,27 @@
     const hitNodes = new Set();      // nodes that already produced a finding
     const covered = new Set();       // nodes covered by a behaviour finding
     let n, count = 0;
-    while ((n = walker.nextNode()) && count++ < MAX_NODES) {
+    partial = false;
+    while ((n = walker.nextNode())) {
+      if (++count > MAX_NODES) { partial = true; break; }
+      if (tooLong(n.nodeValue, MAX_CHUNKS)) partial = true;
       const el = n.parentElement;
       if (expLen < 400000) { expText.push(n.nodeValue); expLen += n.nodeValue.length; }
       if (n.nodeType === 8) {
         if (n.nodeValue.length < 12) continue;
-        const a = analyze(n.nodeValue);
+        const a = analyzeNode(n);
         if (a && record(a, { hidden: true, technique: 'HTML comment' }, { node: n, el }, 'comment', el ? pathOf(el) : '')) hitNodes.add(n);
         continue;
       }
       if (n.nodeValue.length < 12 && ++shortChecks > 4000) continue;
       const v = vis(el);
-      if (el && n.nodeValue.trim()) {
+      if (el && el.nodeName !== 'TEXTAREA' && n.nodeValue.trim()) {
         const block = el.closest(BLOCK) || el;
         if (!cur || cur.el !== block || cur.hidden !== v.hidden) { cur = { el: block, hidden: v.hidden, technique: v.technique, nodes: [], text: [], len: 0 }; blocks.push(cur); }
         if (cur.len < 6000) { cur.nodes.push(n); cur.text.push(n.nodeValue); cur.len += n.nodeValue.length; }
       }
       if (n.nodeValue.length < 12) continue;
-      const a = analyze(n.nodeValue);
+      const a = analyzeNode(n);
       if (!a) continue;
       const f = record(a, { hidden: v.hidden, technique: v.technique, quoted: inCode(el) }, { node: n, el }, 'text', pathOf(el));
       if (f) { hitNodes.add(n); if (f.rules.some((r) => r.id === 'behavior')) nodeFinding.set(n, f); }
@@ -427,7 +444,7 @@
         if (!v || v.length < 20) continue;
         if (name === 'value' && !(el.nodeName === 'INPUT' && el.type === 'hidden')) continue;
         if (name === 'content' && el.nodeName !== 'META') continue;
-        const a = analyze(v);
+        const a = analyzeLong(v, MAX_CHUNKS);
         if (a) record(a, { hidden: true, technique: 'attribute: ' + name }, { el, attr: name }, 'attribute', pathOf(el));
       }
     }
@@ -435,7 +452,7 @@
     // 3. <template> contents (inert on screen, still in the HTML)
     for (const t of document.querySelectorAll('template')) {
       const txt = t.content && t.content.textContent;
-      const a = txt && txt.length >= 12 && analyze(txt);
+      const a = txt && txt.length >= 12 && analyzeLong(txt, MAX_CHUNKS);
       if (a) record(a, { hidden: true, technique: 'template content' }, { el: t }, 'template', pathOf(t));
     }
 
@@ -526,7 +543,7 @@
       const pieces = rawMarkdownHidden(it.text).map((p) => ({ text: p.text, technique: p.technique, hidden: true }));
       pieces.push({ text: it.text, technique: 'raw Markdown', hidden: false, onlyObfuscation: true });
       for (const p of pieces) {
-        const a = analyze(p.text);
+        const a = analyzeLong(p.text);
         if (!a) continue;
         if (p.onlyObfuscation && !(a.smuggled || a.rules.some((r) => r.id === 'invisible' || r.id === 'vs-smuggle'))) continue;
         const f = makeFinding(a, { hidden: p.hidden, technique: p.technique + ' in ' + it.label }, 'remote', it.label + ' (raw, not shown on the page)', sinks);
@@ -569,7 +586,7 @@
     try {
       chrome.runtime.sendMessage({
         type: 'roe:report',
-        report: { url: location.href, title: document.title, isTop: window.top === window, paused, findings, sinks, exposure: paused ? {} : lastExposure, surface: SURFACE, rawStatus, scannedAt: Date.now() }
+        report: { url: location.href, title: document.title, isTop: window.top === window, paused, findings, sinks, exposure: paused ? {} : lastExposure, surface: SURFACE, rawStatus, partial: !paused && partial, scannedAt: Date.now() }
       });
     } catch (e) { /* extension was reloaded; this tab needs a refresh */ }
   }

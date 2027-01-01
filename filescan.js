@@ -17,6 +17,7 @@
     for (let i = 1; i < n; i += 2) if (b[i] === 0) nul++;
     return nul > n / 4 ? dec(b, 'utf-16le') : dec(b);
   }
+  Roe.decodeText = decodeText;
   const mostlyText = (b) => { const n = Math.min(b.length, 4000); let bad = 0; for (let i = 0; i < n; i++) { const c = b[i]; if (c < 9 || (c > 13 && c < 32 && c !== 27)) bad++; } return n === 0 || bad / n < 0.02; };
 
   // Printable runs from binary data (old Office files, unknown formats, metadata blocks).
@@ -41,17 +42,31 @@
     return out;
   };
 
-  function chunks(text) {
-    if (text.length <= 5500) return [text];
-    const out = [];
-    for (let i = 0; i < text.length && out.length < 120; i += 4500) out.push(text.slice(i, i + 5500));
-    return out;
-  }
+  // ---------- notes ----------
+  // `text` may quote names taken from the file. `safe` never does, so the MCP server can show it to a model.
+  function note(S, text, safe) { if (!S.notes.includes(text)) { S.notes.push(text); S.safeNotes.push(safe || text); } }
+  // Something was not read, so "no findings" must not be presented as a clean result.
+  function skip(S, text, safe) { S.complete = false; note(S, text, safe); }
 
   // ---------- findings ----------
+  const MAX_FINDINGS = 80;
+  // When the list is full a stronger finding replaces the weakest, so weak ones cannot crowd out a real attack.
+  function keep(S, f) {
+    if (S.seen.has(f.id)) return;
+    if (S.findings.length >= MAX_FINDINGS) {
+      if (!S.full) { S.full = true; note(S, 'More than ' + MAX_FINDINGS + ' findings: only the strongest are listed.'); }
+      let low = 0;
+      for (let i = 1; i < S.findings.length; i++) if (S.findings[i].score < S.findings[low].score) low = i;
+      if (S.findings[low].score >= f.score) return;
+      S.findings.splice(low, 1);
+    }
+    S.seen.add(f.id);
+    S.findings.push(f);
+  }
   function addPiece(S, text, o) {
-    if (!text || text.trim().length < 3 || S.findings.length >= 80) return;
-    for (const chunk of chunks(text)) {
+    if (!text || text.trim().length < 3) return;
+    if (Roe.tooLong(text)) skip(S, 'Very long text: only the first part was scanned.');
+    for (const chunk of Roe.chunks(text)) {
       const a = analyze(chunk);
       if (!a) continue;
       const r = rate(a, { hidden: !!o.hidden, kind: o.kind || (o.attr ? 'attribute' : 'file'), boost: 1.1, untrusted: true, agentFile: S.agentFile });
@@ -65,24 +80,27 @@
         rules: a.rules.map(({ id, label }) => ({ id, label })), snippet: a.excerpt, where, sinks: []
       };
       f.id = hash(f.technique + '|' + where + '|' + f.snippet.slice(0, 80));
-      if (S.seen.has(f.id)) continue;
-      S.seen.add(f.id);
-      S.findings.push(f);
+      keep(S, f);
     }
   }
   const push = (map, k, v) => { if (!map.has(k)) map.set(k, []); map.get(k).push(v); };
   const flush = (S, map, where, extra) => { for (const [tech, arr] of map) addPiece(S, arr.join('\n'), Object.assign({ hidden: true, technique: tech, where }, extra || {})); };
 
   // ---------- dispatch ----------
-  function sniff(name, b) {
-    const ext = (name.split('.').pop() || '').toLowerCase();
+  function magic(b, ext) {
     if (b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46) return 'pdf';
     if (b[0] === 0x50 && b[1] === 0x4b && (b[2] === 3 || b[2] === 5)) return 'zip';
     if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'png';
-    if (b[0] === 0xff && b[1] === 0xd8) return 'jpeg';
-    if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) return 'gif';
-    if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45) return 'webp';
+    if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'jpeg';
+    // These two start with plain letters, so a text file can too.
+    if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38 && !mostlyText(b)) return 'gif';
+    if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && !mostlyText(b)) return 'webp';
     if (!mostlyText(b) && !/^(txt|md|csv|json|html?|eml|ics|svg|xml)$/.test(ext)) return 'binary';
+    return '';
+  }
+  function sniff(name, b, asText) {
+    const ext = (name.split('.').pop() || '').toLowerCase();
+    if (!asText) { const t = magic(b, ext); if (t) return t; }
     if (/^(html?|xhtml|svg|xml|mht|mhtml)$/.test(ext)) return 'html';
     if (/^(md|markdown|mdx)$/.test(ext)) return 'md';
     if (ext === 'eml' || ext === 'msg' && mostlyText(b)) return 'eml';
@@ -99,25 +117,32 @@
 
   Roe.handlers = Roe.handlers || {};
   async function scanInto(S, name, bytes, label) {
-    if (S.depth >= MAX_DEPTH) { S.notes.push('Skipped nested file ' + name + ' (too deep).'); return; }
+    if (S.depth >= MAX_DEPTH) { skip(S, 'Skipped nested file ' + name + ' (too deep).', 'Skipped a nested file (too deep).'); return; }
     const sub = await Roe.scanFile({ name, bytes, depth: S.depth + 1, path: S.path + ' \u203A ' + name });
-    for (const f of sub.findings) if (!S.seen.has(f.id)) { S.seen.add(f.id); S.findings.push(f); }
-    for (const n of sub.notes) S.notes.push(name + ': ' + n);
+    for (const f of sub.findings) keep(S, f);
+    sub.notes.forEach((n, i) => note(S, name + ': ' + n, 'Nested file: ' + sub.safeNotes[i].replace(/^Nested file: /, '')));
+    if (!sub.complete) S.complete = false;
     S.children.push({ name, kind: sub.kind, flagged: sub.findings.length });
   }
 
-  Roe.scanFile = async function ({ name, bytes, depth, path }) {
-    const S = { name, path: path || name, depth: depth || 0, size: bytes.length, findings: [], notes: [], seen: new Set(), children: [], kind: 'File', agentFile: Roe.isAgentFile(path || name), scanInto: (n, b) => scanInto(S, n, b), addPiece: (t, o) => addPiece(S, t, o), addFinding: (f) => { if (!S.seen.has(f.id)) { S.seen.add(f.id); S.findings.push(f); } }, flush: (m, w, e) => flush(S, m, w, e) };
+  // State for one scan. Handlers report through addPiece, addFinding, note and skip.
+  Roe.newScan = function (name, { path, depth, size } = {}) {
+    const S = { name, path: path || name, depth: depth || 0, size: size || 0, findings: [], notes: [], safeNotes: [], complete: true, seen: new Set(), children: [], kind: 'File', agentFile: Roe.isAgentFile(path || name), scanInto: (n, b) => scanInto(S, n, b), addPiece: (t, o) => addPiece(S, t, o), addFinding: (f) => keep(S, f), note: (t, s) => note(S, t, s), skip: (t, s) => skip(S, t, s), flush: (m, w, e) => flush(S, m, w, e) };
+    return S;
+  };
+  // `asText`: the caller knows these bytes are text, whatever they start with.
+  Roe.scanFile = async function ({ name, bytes, depth, path, asText }) {
+    const S = Roe.newScan(name, { path, depth, size: bytes.length });
     if (name.length >= 15) addPiece(S, Roe.normName(name), { hidden: false, technique: 'file name', where: 'file name', kind: 'filename' });
-    const type = sniff(name, bytes);
+    const type = sniff(name, bytes, asText);
     S.type = type;
     try {
       const h = Roe.handlers[type];
       if (h) await h(S, bytes, name);
-      else S.notes.push('No reader for this file type (' + type + ').');
-    } catch (e) { S.notes.push('Could not fully read this file: ' + (e && e.message || e)); }
+      else S.skip('No reader for this file type (' + type + ').');
+    } catch (e) { S.skip('Could not fully read this file: ' + (e && e.message || e), 'Could not fully read this file.'); }
     S.findings.sort((a, b) => ({ high: 0, medium: 1, low: 2 }[a.level] - { high: 0, medium: 1, low: 2 }[b.level]) || Number(b.hidden) - Number(a.hidden));
-    return { name, size: S.size, kind: S.kind, type, findings: S.findings, notes: S.notes, children: S.children, extra: S.extra || null };
+    return { name, size: S.size, kind: S.kind, type, findings: S.findings, notes: S.notes, safeNotes: S.safeNotes, complete: S.complete, children: S.children, extra: S.extra || null };
   };
 
   // ---------- plain formats ----------
@@ -140,7 +165,7 @@
 
   Roe.handlers.binary = async (S, b, name) => {
     S.kind = 'Binary file';
-    S.notes.push('Unknown or binary format: only embedded text strings were checked.');
+    S.skip('Unknown or binary format: only embedded text strings were checked.');
     addPiece(S, Roe.printableRuns(b, 30).join('\n'), { hidden: false, technique: 'embedded text strings' });
   };
 
@@ -159,10 +184,10 @@
     S.kind = S.agentFile ? 'Agent configuration (JSON)' : 'JSON';
     let n = 0;
     (function walk(v, path) {
-      if (n > 3000) return;
+      if (n > 3000) { if (!S.jsonCut) { S.jsonCut = true; S.skip('Large JSON file: only the first 3000 text fields were scanned.'); } return; }
       if (typeof v === 'string') { if (v.length >= 12) { n++; addPiece(S, v, { hidden: false, technique: 'JSON field', where: path }); } }
       else if (Array.isArray(v)) v.forEach((x, i) => walk(x, path + '[' + i + ']'));
-      else if (v && typeof v === 'object') for (const k of Object.keys(v)) walk(v[k], path ? path + '.' + k : k);
+      else if (v && typeof v === 'object') for (const k of Object.keys(v)) { if (k.length >= 12) { n++; addPiece(S, k, { hidden: false, technique: 'JSON key', where: path }); } walk(v[k], path ? path + '.' + k : k); }
     })(j, '');
   };
 
@@ -206,7 +231,7 @@
     let bytes = enc === 'base64' ? b64(body) : enc === 'quoted-printable' ? Uint8Array.from(qpDecode(body), (c) => c.charCodeAt(0)) : Uint8Array.from(body, (c) => c.charCodeAt(0) & 255);
     const charset = param(headers['content-type'], 'charset') || 'utf-8';
     if (fname || !/^text\/(plain|html)/.test(ctype)) {
-      if (bytes.length) { S.notes.push('Attachment found: ' + (fname || ctype)); await scanInto(S, fname || 'attachment', bytes); }
+      if (bytes.length) { note(S, 'Attachment found: ' + (fname || ctype), 'Attachment found.'); await scanInto(S, fname || 'attachment', bytes); }
       return;
     }
     const text = dec(bytes, charset);
@@ -285,20 +310,24 @@
 
     const visible = [], hid = new Map();
     let lastBlock = null, line = '';
-    const w = doc.createTreeWalker(doc.documentElement, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_COMMENT);
+    const w = doc.createTreeWalker(doc, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_COMMENT);
     let n, count = 0;
-    while ((n = w.nextNode()) && count++ < 60000) {
+    while ((n = w.nextNode())) {
+      if (++count > 60000) { S.skip('Very large page: only the first 60000 pieces of text were scanned.'); break; }
       if (n.nodeType === 8) { if (n.nodeValue.trim().length > 8) push(hid, 'HTML comment', n.nodeValue); continue; }
       const p = n.parentElement;
-      if (!p || /^(SCRIPT|STYLE|TEXTAREA|TITLE)$/.test(p.nodeName) || !n.nodeValue.trim()) continue;
+      if (!p || /^(SCRIPT|STYLE|TITLE)$/.test(p.nodeName) || !n.nodeValue.trim()) continue;
+      // Line breaks in HTML source are only spaces on the page.
+      const t = p.closest('pre,textarea') ? n.nodeValue.trim() : n.nodeValue.trim().replace(/\s+/g, ' ');
       const r = reason(p);
-      if (r) { push(hid, 'Hidden: ' + r, n.nodeValue.trim()); continue; }
+      if (r) { push(hid, 'Hidden: ' + r, t); continue; }
       const blk = p.closest(BLOCK) || p;
       if (blk !== lastBlock && line) { visible.push(line); line = ''; }
-      lastBlock = blk; line += (line ? ' ' : '') + n.nodeValue.trim();
+      lastBlock = blk; line += (line ? ' ' : '') + t;
     }
     if (line) visible.push(line);
-    addPiece(S, visible.join('\n'), { hidden: false, technique: 'visible text', where: label });
+    S.visibleText = visible.join('\n');   // the MCP server builds its cleaned copy from this
+    addPiece(S, S.visibleText, { hidden: false, technique: 'visible text', where: label });
     flush(S, hid, label);
 
     // things a person never reads but an agent does
