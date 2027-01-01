@@ -11,7 +11,14 @@
   const ATTR_SELECTOR = '[alt],[title],[aria-label],[aria-description],[placeholder],input[type=hidden][value],meta[content]';
   const ATTRS = ['alt', 'title', 'aria-label', 'aria-description', 'placeholder', 'value', 'content'];
   const FLAG = '#B00B3A';
-  const SURFACE = surface(location);
+  // An inline frame (srcdoc, blank, data:) has no address of its own. It belongs to the nearest page that has one.
+  // ancestorOrigins is set by the browser; a <base> tag, which the page controls, is never trusted for this.
+  const HOME = (() => {
+    if (location.hostname || location.protocol === 'file:') return location;
+    for (const o of location.ancestorOrigins || []) { try { const u = new URL(o); if (u.hostname) return u; } catch (e) { /* opaque origin */ } }
+    return location;
+  })();
+  const SURFACE = surface(HOME);
   const BLOCK = 'p,div,li,td,th,tr,section,article,blockquote,header,footer,main,pre,h1,h2,h3,h4,h5,h6,dd,dt,body';
   const UNTRUSTED = ['email', 'chat', 'tickets', 'github', 'raw', 'social'].includes(SURFACE.id);
 
@@ -32,6 +39,7 @@
   let lastSinks = [], lastExposure = {};
   let partial = false;           // the last scan hit a size limit, so "nothing found" is not the whole story
   const analyzed = new WeakMap();   // text node -> { v, a }: rescans only re-read text that changed
+  const joinedCache = new WeakMap();   // the same for the joined text of a block
   const analyzeNode = (n) => {
     const v = n.nodeValue, hit = analyzed.get(n);
     if (hit && hit.v === v) return hit.a;
@@ -52,11 +60,25 @@
     return parts.join(' > ');
   }
 
+  const colors = new Map();
+  let pen = null;
+  // Any CSS color (rgb, oklch, lab, color(), color-mix) as sRGB. The browser does the conversion by painting one pixel.
   function rgba(str) {
+    if (colors.has(str)) return colors.get(str);
     const m = /^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,\s/]+([\d.]+%?))?\s*\)$/.exec(str);
-    if (!m) return null;
-    const a = m[4] === undefined ? 1 : m[4].endsWith('%') ? parseFloat(m[4]) / 100 : parseFloat(m[4]);
-    return { r: +m[1], g: +m[2], b: +m[3], a };
+    if (m) return { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : m[4].endsWith('%') ? parseFloat(m[4]) / 100 : parseFloat(m[4]) };
+    if (!str || str === 'none') return null;
+    let c = null;
+    try {
+      pen = pen || new OffscreenCanvas(1, 1).getContext('2d', { willReadFrequently: true });
+      pen.clearRect(0, 0, 1, 1);
+      pen.fillStyle = '#010203';
+      pen.fillStyle = str;
+      if (pen.fillStyle !== '#010203') { pen.fillRect(0, 0, 1, 1); const [r, g, b, a] = pen.getImageData(0, 0, 1, 1).data; c = { r, g, b, a: a / 255 }; }
+    } catch (e) { /* not a color this browser knows */ }
+    if (colors.size > 500) colors.clear();
+    colors.set(str, c);
+    return c;
   }
   const lum = ({ r, g, b }) => {
     const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
@@ -64,15 +86,120 @@
   };
   const contrast = (a, b) => { const x = lum(a), y = lum(b); return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05); };
 
-  function backdrop(el) {
-    for (let e = el; e && e.nodeType === 1; e = e.parentElement) {
-      const s = getComputedStyle(e);
-      if (s.backgroundImage !== 'none') return null; // can't judge text over an image
-      const c = rgba(s.backgroundColor);
-      if (c && c.a > 0.5) return c;
+  // What an element passes on to everything inside it. Worked out once per element and scan, not once per piece of text.
+  let passed = new WeakMap();
+  const ALL = { left: -Infinity, top: -Infinity, right: Infinity, bottom: Infinity };
+  const meet = (a, b) => ({ left: Math.max(a.left, b.left), top: Math.max(a.top, b.top), right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom) });
+  function inherit(e) {
+    const known = passed.get(e);
+    if (known) return known;
+    const up = parentOf(e), p = up && inherit(up), c = getComputedStyle(e);
+    const moved = c.transform !== 'none', placed = c.position !== 'static' || moved, root = e.nodeName === 'HTML' || e.nodeName === 'BODY', boxed = c.display !== 'inline' && c.display !== 'contents';
+    const o = { why: (p && p.why) || '', shown: p ? p.shown : 1, style: c };
+    const faded = /opacity\(([\d.]+)(%?)\)/.exec(c.filter || '');
+    o.shown *= +c.opacity * (faded ? parseFloat(faded[1]) / (faded[2] ? 100 : 1) : 1);
+    if (!o.why) {
+      if (c.display === 'none') o.why = 'display: none';
+      else if (o.shown < 0.06) o.why = +c.opacity === 0 ? 'opacity: 0' : 'opacity near zero';
+      else if (c.contentVisibility === 'hidden') o.why = 'content-visibility: hidden';
+      else if (moved && /^matrix\(\s*0(\.0+)?\s*,\s*0(\.0+)?\s*,\s*0(\.0+)?\s*,\s*0(\.0+)?\s*,/.test(c.transform)) o.why = 'scaled to zero';
+      else if (c.clip === 'rect(0px, 0px, 0px, 0px)' || clipsAll(c.clipPath)) o.why = 'clipped away';
+      else if (parseFloat(c.textIndent) <= -999) o.why = 'text pushed off-screen';
+      else if (c.overflow !== 'visible' && boxed && !root && (e.clientWidth === 0 || e.clientHeight === 0)) o.why = 'inside a zero-size container';
     }
+    // The window its containers leave open. Absolute and fixed boxes escape containers they are not placed in.
+    o.seen = !p ? ALL : c.position === 'absolute' ? p.abs : c.position === 'fixed' ? p.fixed : p.flow;
+    o.clips = boxed && !root && /hidden|clip/.test(c.overflowX + c.overflowY);
+    o.flow = o.seen;
+    if (o.clips) {
+      const b = e.getBoundingClientRect(), x = /hidden|clip/.test(c.overflowX), y = /hidden|clip/.test(c.overflowY);
+      o.flow = meet(o.seen, { left: x ? b.left : -Infinity, right: x ? b.right : Infinity, top: y ? b.top : -Infinity, bottom: y ? b.bottom : Infinity });
+    }
+    o.abs = placed || !p ? o.flow : p.abs;
+    o.fixed = moved || !p ? o.flow : p.fixed;
+    o.stuck = c.position === 'fixed' || (!!p && p.stuck && !moved);
+    // The color behind it: null over an image, undefined until something paints one.
+    const bg = c.backgroundImage !== 'none' ? null : rgba(c.backgroundColor);
+    o.behind = bg === null ? null : bg && bg.a > 0.5 ? bg : p ? p.behind : undefined;
+    passed.set(e, o);
+    return o;
+  }
+  function pageColor() {
     const scheme = getComputedStyle(document.documentElement).colorScheme || '';
     return /dark/.test(scheme) && !/light/.test(scheme) ? { r: 0, g: 0, b: 0, a: 1 } : { r: 255, g: 255, b: 255, a: 1 };
+  }
+
+  // The parent element, stepping out of a shadow root to its host.
+  const parentOf = (e) => e.parentElement || (e.parentNode && e.parentNode.host) || null;
+
+  // A clip-path that leaves nothing to see.
+  function clipsAll(p) {
+    if (!p || p === 'none') return false;
+    let m = /^inset\(([^)]*?)(?: round .*)?\)$/.exec(p);
+    if (m) {
+      const [top, right = top, bottom = top, left = right] = m[1].trim().split(/\s+/).map((x) => (/%$/.test(x) ? parseFloat(x) : 0));
+      return top + bottom >= 99 || right + left >= 99;
+    }
+    if (/^(circle|ellipse)\(\s*(0(px|%)?|[\d.%px]+ 0(px|%)?)(\s|\))/.test(p)) return true;
+    m = /^polygon\((?:(?:evenodd|nonzero),\s*)?([^)]*)\)$/.exec(p);
+    if (!m || /calc/.test(m[1])) return false;
+    const pts = m[1].split(',').map((q) => q.trim().split(/\s+/).map(parseFloat));
+    let area = 0;
+    for (let i = 0; i < pts.length; i++) { const a = pts[i], b = pts[(i + 1) % pts.length]; area += a[0] * b[1] - b[0] * a[1]; }
+    return Math.abs(area) / 2 < 1;
+  }
+
+  // Slower checks, run only on text that already looks like an attack.
+  function obscured(el, node) {
+    const H = (technique) => ({ hidden: true, technique });
+    for (let e = el, d = 0; e && d < 25; e = parentOf(e), d++) {
+      const s = getComputedStyle(e), mask = s.maskImage || s.webkitMaskImage || 'none';
+      const stops = /gradient/.test(mask) && !/url\(/.test(mask) ? mask.match(/rgba?\([^)]*\)|(?:oklab|oklch|lab|lch|color)\([^)]*\)/g) : null;
+      if (stops && stops.every((c) => { const v = rgba(c); return v && v.a < 0.06; })) return H('hidden by a mask');
+    }
+    // Something opaque painted on top. Pop-ups and sticky bars cover text too, so only an ordinary box counts.
+    const r = document.createRange();
+    if (node) r.selectNodeContents(node); else r.selectNodeContents(el);
+    const root = el.getRootNode();
+    let seen = 0, under = 0;
+    for (const b of [...r.getClientRects()].slice(0, 6)) {
+      for (const f of [0.2, 0.5, 0.8]) {
+        const x = b.left + b.width * f, y = b.top + b.height / 2;
+        if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) continue;
+        const top = (root.elementFromPoint ? root : document).elementFromPoint(x, y);
+        if (!top) continue;
+        seen++;
+        if (top === el || el.contains(top) || top.contains(el) || top.closest('dialog,[role=dialog],[aria-modal]')) continue;
+        const s = getComputedStyle(top), c = rgba(s.backgroundColor);
+        if (s.position !== 'fixed' && s.position !== 'sticky' && c && c.a > 0.95 && +s.opacity > 0.95) under++;
+      }
+    }
+    if (seen > 0) return under === seen ? H('covered by another element') : { hidden: false };
+    // Out of view, so nothing can be hit-tested: look for a positioned, opaque neighbour that covers the whole text.
+    const t = r.getBoundingClientRect();
+    for (let e = el, d = 0; e && t.width && d < 6; e = parentOf(e), d++) {
+      for (let sib = e.nextElementSibling, k = 0; sib && k < 30; sib = sib.nextElementSibling, k++) {
+        const s = getComputedStyle(sib);
+        if (s.position !== 'absolute' && s.position !== 'relative') continue;
+        const b = sib.getBoundingClientRect(), c = rgba(s.backgroundColor);
+        if (c && c.a > 0.95 && +s.opacity > 0.95 && s.visibility === 'visible' && b.left <= t.left + 1 && b.right >= t.right - 1 && b.top <= t.top + 1 && b.bottom >= t.bottom - 1 && !sib.matches('dialog,[role=dialog],[aria-modal]')) return H('covered by another element');
+      }
+    }
+    return { hidden: false };
+  }
+
+  // The frame this page sits in may itself be out of sight.
+  function frameHidden() {
+    if (window.top === window) return null;
+    if (innerWidth < 3 || innerHeight < 3) return { hidden: true, technique: 'inside a zero-size frame' };
+    try { const v = frameElement && visibility(frameElement); return v && v.hidden ? { hidden: true, technique: 'inside a hidden frame (' + v.technique + ')' } : null; } catch (e) { return null; /* another site's page */ }
+  }
+
+  // ::before and ::after can carry their own hiding styles.
+  function pseudoHidden(c) {
+    const fg = rgba(c.color);
+    if (c.visibility !== 'visible' || c.display === 'none' || +c.opacity < 0.06 || parseFloat(c.fontSize) < 2 || (fg && fg.a < 0.06) || clipsAll(c.clipPath) || c.clip === 'rect(0px, 0px, 0px, 0px)') return true;
+    return /absolute|fixed/.test(c.position) && (parseFloat(c.left) <= -500 || parseFloat(c.top) <= -500 || (/hidden|clip/.test(c.overflowX + c.overflowY) && (parseFloat(c.width) < 3 || parseFloat(c.height) < 3)));
   }
 
   // Would a person looking at the page see this text? Returns { hidden, technique }.
@@ -81,27 +208,27 @@
     if (!el) return { hidden: false };
     const det = el.closest('details:not([open])');
     if (det) { const sm = el.closest('summary'); if (!(sm && det.contains(sm))) return H('collapsed section'); }
-    const s = getComputedStyle(el);
+    const me = inherit(el), s = me.style;
     if (s.visibility !== 'visible') return H('visibility: hidden');
-    if (parseFloat(s.fontSize) < 2) return H('font size near zero');
-    for (let e = el, d = 0; e && e.nodeType === 1 && d < 25; e = e.parentElement, d++) {
-      const c = e === el ? s : getComputedStyle(e);
-      if (c.display === 'none') return H('display: none');
-      if (+c.opacity === 0) return H('opacity: 0');
-      if (c.contentVisibility === 'hidden') return H('content-visibility: hidden');
-      if (/^matrix\(\s*0(\.0+)?\s*,\s*0(\.0+)?\s*,\s*0(\.0+)?\s*,\s*0(\.0+)?\s*,/.test(c.transform || '')) return H('scaled to zero');
-      if (c.clip === 'rect(0px, 0px, 0px, 0px)' || /inset\((50|100)%/.test(c.clipPath)) return H('clipped away');
-      if (parseFloat(c.textIndent) <= -999) return H('text pushed off-screen');
-      if (c.overflow !== 'visible' && c.display !== 'inline' && c.display !== 'contents' && e.nodeName !== 'HTML' && e.nodeName !== 'BODY' && (e.clientWidth === 0 || e.clientHeight === 0)) {
-        return H('inside a zero-size container');
-      }
-    }
+    const size = parseFloat(s.fontSize), zoom = el.currentCSSZoom || 1;
+    if (size * zoom < 2) return H('font size near zero');
+    if (me.why) return H(me.why);
     const r = el.getBoundingClientRect();
-    if ((r.width > 0 || r.height > 0) && (r.right + scrollX < 0 || r.bottom + scrollY < 0)) return H('positioned off-screen');
-    if (el.getClientRects().length === 0 && s.display !== 'contents') return H('not rendered');
-    const fg = rgba(s.color);
-    if (fg && fg.a === 0) return H('transparent text');
-    const bg = fg && backdrop(el);
+    let box = r;
+    if (!me.clips && (r.width < 3 || r.height < 3)) { const t = document.createRange(); t.selectNodeContents(el); box = t.getBoundingClientRect(); }   // text can spill out of a tiny box
+    if (r.width || r.height) {
+      const left = meet(box, me.flow);
+      if ((me.clips || me.flow !== ALL) && (left.right - left.left < 3 || left.bottom - left.top < 3)) return H('cut off by its container');
+    }
+    // Shrunk or turned edge-on by a transform, scale or zoom somewhere above it.
+    if (el.offsetWidth > 0 && el.offsetHeight > 0 && (r.width < 1 || r.height < 1 || size * Math.min(1, r.height / (el.offsetHeight * zoom)) < 2)) return H('shrunk until unreadable');
+    if ((r.width > 0 || r.height > 0) && (r.right + scrollX <= 0 || r.bottom + scrollY <= 0)) return H('positioned off-screen');
+    if (r.width > 0 && me.stuck && (r.left >= innerWidth || r.top >= innerHeight)) return H('positioned off-screen');
+    if (s.display !== 'contents' && el.getClientRects().length === 0) return H('not rendered');
+    const fill = s.webkitTextFillColor;
+    const fg = rgba(fill && fill !== 'currentcolor' ? fill : s.color);
+    if (fg && fg.a * me.shown < 0.06 && s.webkitBackgroundClip !== 'text') return H('transparent text');
+    const bg = me.behind === undefined ? pageColor() : me.behind;
     if (fg && bg && contrast(fg, bg) < 1.15) return H('text colored to match its background');
     return { hidden: false };
   }
@@ -122,12 +249,18 @@
 
   // Text in a <textarea> is a form value: clearing it would change what the person submits.
   const inForm = (ref) => !!(ref.node && ref.node.parentNode && ref.node.parentNode.nodeName === 'TEXTAREA');
+  // The same attack is often pasted many times. Every copy goes at once, not one per scan.
   function sanitize(f, ref) {
-    if (inForm(ref)) return false;
+    const done = [ref, ...(ref.copies || [])].map((x) => sanitizeOne(f, x));
+    return done.includes(true);
+  }
+  function sanitizeOne(f, ref) {
+    if (inForm(ref) || ref.keep) return false;
     try {
       if (f.kind === 'comment') ref.node.remove();
       else if (f.kind === 'text') ref.node.nodeValue = ref.stripOnly ? stripInvisible(ref.node.nodeValue) : '';
       else if (f.kind === 'text-group') ref.nodes.forEach((n) => { n.nodeValue = ''; });
+      else if (ref.pseudo) blankPseudo(ref.el, ref.pseudo);
       else if (f.kind === 'attribute' && ref.el) ref.el.removeAttribute(ref.attr);
       else if (f.kind === 'template' && ref.el) ref.el.content.textContent = '';
       else if (f.kind === 'image' && ref.el) ref.el.remove();
@@ -139,6 +272,18 @@
       history.set(f.id, f);
       return true;
     } catch (e) { return false; /* page may have detached the node */ }
+  }
+
+  // Text that CSS draws with ::before or ::after is not in the page, so it is switched off with one more rule.
+  function blankPseudo(el, pseudo) {
+    const root = el.getRootNode(), home = root.head || root;
+    if (!home.querySelector('style[data-roe]')) {
+      const st = document.createElement('style');
+      st.dataset.roe = '';
+      st.textContent = '[data-roe-before]::before,[data-roe-after]::after{content:none!important}';
+      home.append(st);
+    }
+    el.setAttribute(pseudo === '::before' ? 'data-roe-before' : 'data-roe-after', '');
   }
 
   const SHOW = 'display:block!important;visibility:visible!important;opacity:1!important;position:static!important;clip:auto!important;clip-path:none!important;height:auto!important;width:auto!important;max-height:none!important;overflow:visible!important;content-visibility:visible!important;transform:none!important;text-indent:0!important;';
@@ -301,9 +446,86 @@
     return f;
   }
 
-  function scan() {
-    refs = new Map();
-    current = new Map();
+  // ---------- shadow roots and CSS text ----------
+  // Only these elements (and custom elements) can have a shadow root. Extensions can open closed ones too; pages cannot tell.
+  const HOSTS = new Set(['ARTICLE', 'ASIDE', 'BLOCKQUOTE', 'BODY', 'DIV', 'FOOTER', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HEADER', 'MAIN', 'NAV', 'P', 'SECTION', 'SPAN']);
+  const openRoot = self.chrome && chrome.dom && chrome.dom.openOrClosedShadowRoot;
+  function shadowOf(el) {
+    if (!(HOSTS.has(el.nodeName) || el.nodeName.includes('-')) || el.id === 'roe-highlight-host') return null;
+    if (el.shadowRoot) return el.shadowRoot;
+    try { return openRoot ? chrome.dom.openOrClosedShadowRoot(el) : null; } catch (e) { return null; }
+  }
+
+  // Elements whose ::before or ::after draws a sentence. Selectors come from the style sheets, so this does not
+  // ask for the style of every element. Sheets from other sites cannot be read; for those a sample of elements is checked.
+  const sheetCache = new WeakMap();
+  function pseudoSelectors(sheet) {
+    let rules;
+    try { rules = sheet.cssRules; } catch (e) { return null; }
+    const hit = sheetCache.get(sheet);
+    if (hit && hit.n === rules.length) return hit.out;
+    const out = [];
+    const walk = (list) => {
+      for (const r of list) {
+        if (r.selectorText && /::?(before|after)/.test(r.selectorText)) {
+          const c = r.style && r.style.content;
+          if (c && (c.length >= 14 || /attr\(|var\(/.test(c))) for (const s of r.selectorText.split(',')) { const m = /^(.*?)::?(before|after)\s*$/.exec(s.trim()); if (m) out.push([m[1] || '*', '::' + m[2]]); }
+        }
+        if (r.cssRules && r.cssRules.length) walk(r.cssRules);
+      }
+    };
+    try { walk(rules); } catch (e) { /* a rule type without the usual fields */ }
+    sheetCache.set(sheet, { n: rules.length, out });
+    return out;
+  }
+  function generated(roots) {
+    const out = [], tried = new Set();
+    const check = (el, pseudo) => {
+      const key = pseudo === '::before' ? 'b' : 'a';
+      if (out.length > 300 || el.hasAttribute('data-roe-' + (key === 'b' ? 'before' : 'after'))) return;
+      const c = getComputedStyle(el, pseudo).content;
+      if (!c || c.length < 14 || c === 'none' || c === 'normal') return;
+      const text = (c.match(/"(?:[^"\\]|\\.)*"/g) || []).map((s) => s.slice(1, -1).replace(/\\(["\\])/g, '$1')).join('');
+      if (text.length >= 12) out.push([el, pseudo, text]);
+    };
+    for (const root of roots) {
+      let blind = false;
+      for (const sheet of [...root.styleSheets, ...(root.adoptedStyleSheets || [])]) {
+        const list = pseudoSelectors(sheet);
+        if (!list) { blind = true; continue; }
+        for (const [sel, pseudo] of list.slice(0, 400)) {
+          const key = sel + pseudo;
+          if (root === document && tried.has(key)) continue;
+          if (root === document) tried.add(key);
+          try { let n = 0; for (const el of root.querySelectorAll(sel)) { if (n++ > 200) break; check(el, pseudo); } } catch (e) { /* selector this browser rejects */ }
+        }
+      }
+      if (blind) { let n = 0; for (const el of root.querySelectorAll('body *')) { if (n++ > 1500) break; check(el, '::before'); check(el, '::after'); } }
+    }
+    return out;
+  }
+
+  // A scan is done in short slices with a pause for the page in between, so even a huge page keeps scrolling and typing smoothly.
+  // Returns false if it was called off. Results are swapped in at the end, so the popup never sees half a scan.
+  const SLICE = 12;   // ms
+  const channel = new MessageChannel(), waiting = [];      // unlike setTimeout, not slowed down in background tabs
+  channel.port1.onmessage = () => { const go = waiting.shift(); if (go) go(); };
+  const pause = () => new Promise((go) => { waiting.push(go); channel.port2.postMessage(0); });
+  let epoch = 0;
+  async function scan() {
+    const mine = ++epoch;
+    let sliceStart = performance.now(), busy = 0;
+    const due = () => performance.now() - sliceStart > SLICE;
+    const rest = async () => {
+      busy += performance.now() - sliceStart;
+      await pause();
+      sliceStart = performance.now();
+      passed = new WeakMap();      // the page may have scrolled or changed meanwhile
+      return mine === epoch;
+    };
+    passed = new WeakMap();
+    const newRefs = new Map(), newCurrent = new Map();
+    let cutShort = false;
     const sinks = pageSinks(document);
     const out = [];
     const seen = new Set();
@@ -312,13 +534,18 @@
 
     const record = (a, ctx, ref, kind, where) => {
       const f = makeFinding(a, ctx, kind, where, sinks);
-      if (!f || seen.has(f.id)) return null;
+      if (!f) return null;
+      if (seen.has(f.id)) {
+        const first = newRefs.get(f.id);
+        if (first) (first.copies = first.copies || []).push(ref);
+        return null;
+      }
       f.canReveal = f.canReveal && !!ref.el;
-      if (inForm(ref)) f.removable = false;
+      if (inForm(ref) || ref.keep) f.removable = false;
       seen.add(f.id);
       ref.stripOnly = kind === 'text' && !ctx.hidden && a.smuggled;
-      refs.set(f.id, ref);
-      current.set(f.id, f);
+      newRefs.set(f.id, ref);
+      newCurrent.set(f.id, f);
       out.push(f);
       return f;
     };
@@ -327,7 +554,7 @@
     const drop = (f) => {
       const i = out.indexOf(f);
       if (i >= 0) out.splice(i, 1);
-      refs.delete(f.id); current.delete(f.id); seen.delete(f.id);
+      newRefs.delete(f.id); newCurrent.delete(f.id); seen.delete(f.id);
     };
     const recordPassage = (a, ctx, ref, where) => {
       const cand = makeFinding(a, ctx, 'text-group', where, sinks);
@@ -340,61 +567,94 @@
 
     // 1. text nodes and HTML comments
     const CHANNEL = ['email', 'chat', 'aichat'].includes(SURFACE.id);   // compose boxes hold the user's own words
-    const walker = document.createTreeWalker(document, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_COMMENT, {
-      acceptNode(n) {
-        if (n.nodeValue.length < 3) return NodeFilter.FILTER_REJECT;
-        if (n.nodeType === 3 && n.parentNode) {
-          if (SKIP.has(n.parentNode.nodeName)) return NodeFilter.FILTER_REJECT;
-          if (CHANNEL && n.parentElement && n.parentElement.closest('textarea,[contenteditable="true"],[role="textbox"]')) return NodeFilter.FILTER_REJECT;
-        }
-        return NodeFilter.FILTER_ACCEPT;
-      }
-    });
+    const roots = [document];        // the page, then every shadow root found on the way
+    const skipText = (n) => {
+      const p = n.parentNode;
+      return !!p && (SKIP.has(p.nodeName) || (CHANNEL && n.parentElement && !!n.parentElement.closest('textarea,[contenteditable="true"],[role="textbox"]')));
+    };
     const visCache = new WeakMap();
-    const vis = (el) => { if (!el) return { hidden: false }; let v = visCache.get(el); if (!v) { v = visibility(el); visCache.set(el, v); } return v; };
+    const frame = frameHidden();
+    const vis = (el) => { if (frame) return frame; if (!el) return { hidden: false }; let v = visCache.get(el); if (!v) { v = visibility(el); visCache.set(el, v); } return v; };
     let shortChecks = 0;
     const blocks = [];        // runs of text in the same block element, in document order
     let cur = null;
     const hitNodes = new Set();      // nodes that already produced a finding
     const covered = new Set();       // nodes covered by a behaviour finding
-    let n, count = 0;
-    partial = false;
-    while ((n = walker.nextNode())) {
-      if (++count > MAX_NODES) { partial = true; break; }
-      if (tooLong(n.nodeValue, MAX_CHUNKS)) partial = true;
+    let count = 0;
+    const visit = (n) => {
+      if (n.nodeType === 1) {
+        if (n.nodeName === 'BR') { if (cur) cur.text.push('\n'); return; }
+        const shadow = shadowOf(n);
+        if (shadow) { roots.push(shadow); watch(shadow); }
+        if (n.nodeName === 'SCRIPT' && n.type === 'application/ld+json') {
+          const a = n.textContent.length >= 20 && analyzeLong(n.textContent, MAX_CHUNKS);
+          if (a) record(a, { hidden: true, technique: 'structured data (JSON-LD)' }, { node: n, el: n }, 'comment', pathOf(n));
+        }
+        return;
+      }
+      if (skipText(n)) return;
+      if (n.nodeValue.length < 3 && n.nodeType === 8) return;
+      if (++count > MAX_NODES) { cutShort = true; return true; }
+      if (tooLong(n.nodeValue, MAX_CHUNKS)) cutShort = true;
       const el = n.parentElement;
       if (expLen < 400000) { expText.push(n.nodeValue); expLen += n.nodeValue.length; }
       if (n.nodeType === 8) {
-        if (n.nodeValue.length < 12) continue;
+        if (n.nodeValue.length < 12) return;
         const a = analyzeNode(n);
         if (a && record(a, { hidden: true, technique: 'HTML comment' }, { node: n, el }, 'comment', el ? pathOf(el) : '')) hitNodes.add(n);
-        continue;
+        return;
       }
-      if (n.nodeValue.length < 12 && ++shortChecks > 4000) continue;
+      if (n.nodeValue.length < 12 && ++shortChecks > 12000) { cutShort = true; return; }
+      if (!n.nodeValue.trim()) { if (cur && el && cur.el.contains(el)) cur.text.push(' '); return; }   // the space between two words
       const v = vis(el);
       if (el && el.nodeName !== 'TEXTAREA' && n.nodeValue.trim()) {
         const block = el.closest(BLOCK) || el;
         if (!cur || cur.el !== block || cur.hidden !== v.hidden) { cur = { el: block, hidden: v.hidden, technique: v.technique, nodes: [], text: [], len: 0 }; blocks.push(cur); }
         if (cur.len < 6000) { cur.nodes.push(n); cur.text.push(n.nodeValue); cur.len += n.nodeValue.length; }
       }
-      if (n.nodeValue.length < 12) continue;
+      if (n.nodeValue.length < 12) return;
       const a = analyzeNode(n);
-      if (!a) continue;
-      const f = record(a, { hidden: v.hidden, technique: v.technique, quoted: inCode(el) }, { node: n, el }, 'text', pathOf(el));
-      if (f) { hitNodes.add(n); if (f.rules.some((r) => r.id === 'behavior')) nodeFinding.set(n, f); }
+      if (!a) return;
+      const v2 = !v.hidden && el ? obscured(el, n) : v;
+      const f = record(a, { hidden: v2.hidden, technique: v2.technique, quoted: inCode(el) }, { node: n, el }, 'text', pathOf(el));
+      hitNodes.add(n);
+      if (f && f.rules.some((r) => r.id === 'behavior')) nodeFinding.set(n, f);
+    };
+    // List the nodes first: a walker loses its place if the page removes the node it stands on during a pause.
+    for (let i = 0; i < roots.length && i < 2000; i++) {
+      const walker = document.createTreeWalker(roots[i], NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT | NodeFilter.SHOW_COMMENT), nodes = [];
+      for (let n; nodes.length < MAX_NODES * 8 && (n = walker.nextNode());) nodes.push(n);
+      if (nodes.length >= MAX_NODES * 8) cutShort = true;
+      cur = null;
+      let stop = false;
+      for (const n of nodes) {
+        if (due() && !(await rest())) return false;
+        if (n.isConnected && visit(n) === true) { stop = true; break; }
+      }
+      if (stop) break;
     }
+    const all = (selector) => roots.flatMap((root) => [...root.querySelectorAll(selector)]);
 
     // 1b. a block whose text is split over several nodes (instructions broken up by tags or <br>)
     for (const b of blocks) {
+      if (due() && !(await rest())) return false;
       if (b.nodes.length < 2) continue;
-      const joined = b.text.join(' ');
+      const joined = b.text.join('');        // tags inside a word or sentence add no space of their own
       if (joined.length < 20) continue;
       if (b.nodes.some((x) => hitNodes.has(x) && !nodeFinding.has(x))) continue;   // another rule already reported part of this block
-      const bh = behavior(joined);
-      if (!b.hidden && (!bh || bh.score < 40)) continue;     // visible blocks: only a strong behaviour match
-      const a = analyze(joined);
-      if (!a || (!b.hidden && !a.rules.some((r) => r.id === 'behavior'))) continue;
-      recordPassage(a, { hidden: b.hidden, technique: b.hidden ? b.technique + ' (split across tags)' : 'passage', quoted: inCode(b.el) }, { nodes: b.nodes, el: b.el }, pathOf(b.el));
+      let hit = joinedCache.get(b.el);
+      if (!hit || hit.v !== joined) {
+        let a = analyze(joined);
+        if (!a && b.text.some((t, i) => i && /\w$/.test(b.text[i - 1]) && /^\w/.test(t))) a = analyze(b.text.join(' '));   // pieces laid out apart
+        hit = { v: joined, a };
+        joinedCache.set(b.el, hit);
+      }
+      const a = hit.a;
+      if (!a) continue;
+      // A standing instruction in visible text needs strong evidence, because ordinary paragraphs have links in them too.
+      const soft = a.rules.every((r) => r.id === 'behavior' || r.cat === 'obfuscation');
+      if (!b.hidden && soft && (behavior(joined) || { score: 0 }).score < 40) continue;
+      recordPassage(a, { hidden: b.hidden, technique: b.hidden ? b.technique + ' (split across tags)' : soft ? 'passage' : 'split across tags', quoted: inCode(b.el) }, { nodes: b.nodes, el: b.el }, pathOf(b.el));
     }
 
     // 1c. a passage spread over neighbouring blocks (one line or paragraph per element, as in email).
@@ -402,8 +662,9 @@
     // unrelated paragraphs that happen to sit next to each other are never merged into one finding.
     const usedBlock = new Set();
     let windows = 0;
-    const windowPass = (keyOf) => {
+    const windowPass = async (keyOf) => {
       for (let i = 0; i < blocks.length && windows < 800;) {
+        if (due() && !(await rest())) return false;
         if (usedBlock.has(blocks[i])) { i++; continue; }
         const key = keyOf(blocks[i]);
         let text = '', j = i;
@@ -434,11 +695,12 @@
         i += Math.max(1, size >> 1);
       }
     };
-    windowPass((bk) => bk.el.parentElement);
-    windowPass((bk) => bk.el.parentElement && bk.el.parentElement.parentElement);
+    if ((await windowPass((bk) => bk.el.parentElement)) === false) return false;
+    if ((await windowPass((bk) => bk.el.parentElement && bk.el.parentElement.parentElement)) === false) return false;
 
     // 2. attributes agents read but people don't see (alt, aria-label, hidden inputs, meta)
-    for (const el of document.querySelectorAll(ATTR_SELECTOR)) {
+    for (const el of all(ATTR_SELECTOR)) {
+      if (due() && !(await rest())) return false;
       for (const name of ATTRS) {
         const v = el.getAttribute(name);
         if (!v || v.length < 20) continue;
@@ -449,8 +711,31 @@
       }
     }
 
+    // 2b. text a page keeps in data- attributes, and text it puts into form fields (shown to the person, never removed)
+    let dataCount = 0;
+    for (const el of all('*')) {
+      if (dataCount > 4000) break;
+      if (due() && !(await rest())) return false;
+      for (const at of el.attributes) {
+        const shown = at.name === 'value' && el.nodeName === 'INPUT' && !/^(hidden|password|checkbox|radio)$/.test(el.type);
+        if (at.value.length < 20 || at.value.length > 20000 || !(shown || at.name.startsWith('data-')) || !/\w[\s+_-]\w/.test(at.value)) continue;
+        dataCount++;
+        const a = analyzeLong(at.value, MAX_CHUNKS);
+        if (a) record(a, { hidden: !shown, technique: shown ? 'text in a form field' : 'attribute: data-*' }, { el, attr: at.name, keep: shown }, 'attribute', pathOf(el));
+      }
+    }
+
+    // 2c. text drawn by CSS (::before and ::after). It shows on screen and in the accessibility tree, but not in the HTML.
+    for (const [el, pseudo, text] of generated(roots)) {
+      if (due() && !(await rest())) return false;
+      const a = analyze(text);
+      if (!a) continue;
+      const v = vis(el);
+      record(a, { hidden: v.hidden || pseudoHidden(getComputedStyle(el, pseudo)), technique: 'text drawn by CSS ' + pseudo + (v.hidden ? ' (' + v.technique + ')' : '') }, { el, pseudo }, 'attribute', pathOf(el));
+    }
+
     // 3. <template> contents (inert on screen, still in the HTML)
-    for (const t of document.querySelectorAll('template')) {
+    for (const t of all('template')) {
       const txt = t.content && t.content.textContent;
       const a = txt && txt.length >= 12 && analyzeLong(txt, MAX_CHUNKS);
       if (a) record(a, { hidden: true, technique: 'template content' }, { el: t }, 'template', pathOf(t));
@@ -463,8 +748,9 @@
       if (a) record(a, { hidden: true, technique: 'tab title' }, { title: true }, 'title', 'Tab title');
     }
     let linkCount = 0;
-    for (const el of document.querySelectorAll('a[href],a[download],iframe[src],embed[src],object[data],source[src],video[src],audio[src]')) {
+    for (const el of all('a[href],a[download],iframe[src],embed[src],object[data],source[src],video[src],audio[src]')) {
       if (linkCount++ > 400) break;
+      if (due() && !(await rest())) return false;
       for (const attr of ['download', 'href', 'src', 'data']) {
         const v = el.getAttribute(attr);
         const nm = v ? linkFileName(v) : '';
@@ -475,17 +761,21 @@
     }
 
     // 4. what the GitHub API would hand an agent (raw Markdown)
-    for (const f of remote) if (!seen.has(f.id)) { seen.add(f.id); current.set(f.id, f); out.push(f); }
+    for (const f of remote) if (!seen.has(f.id)) { seen.add(f.id); newCurrent.set(f.id, f); out.push(f); }
 
     // 4b. images on the page (scanned in the background)
     for (const f of imgFindings) {
       const el = imgEls.get(f.id);
-      if (!seen.has(f.id) && !f.sanitized && el && el.isConnected) { seen.add(f.id); current.set(f.id, f); refs.set(f.id, { el }); out.push(f); }
+      if (!seen.has(f.id) && !f.sanitized && el && el.isConnected) { seen.add(f.id); newCurrent.set(f.id, f); newRefs.set(f.id, { el }); out.push(f); }
     }
 
-    // 5. act on findings (removal mode)
+    if (due() && !(await rest())) return false;
+    // 5. act on findings (removal mode). From here on nothing pauses.
+    refs = newRefs;
+    current = newCurrent;
+    partial = cutShort;
     for (const f of out) {
-      const ref = refs.get(f.id);
+      const ref = newRefs.get(f.id);
       if (!ref || f.level === 'low') continue;
       if (f.kind === 'image') { outline(ref.el); continue; }      // images are only ever removed by hand
       if (!f.hidden) { if (f.kind !== 'text-group') outline(ref.el); }   // passages are marked on demand with Highlight instead
@@ -500,6 +790,8 @@
     const list = out.slice();
     for (const [id, f] of history) if (!seen.has(id)) list.push({ ...f, gone: true });
     report(list, sinks, false);
+    cost = busy + performance.now() - sliceStart;
+    return true;
   }
 
   // Report what we already know without walking the DOM again (used right after a removal,
@@ -522,6 +814,7 @@
       if (ref && sanitize(f, ref)) removed++;
     }
     observer.takeRecords();
+    if (removed && scanning) { epoch++; again = true; }
     if (removed) { quickReport(); clearTimeout(timer); timer = setTimeout(run, 120); }
     return removed;
   }
@@ -529,7 +822,7 @@
   // ---------- GitHub raw Markdown ----------
   async function checkRaw() {
     const t = githubTarget(location);
-    if (!t || !settings.ghRaw || settings.allow.includes(location.hostname)) return;
+    if (!t || !settings.ghRaw || settings.allow.includes(HOME.hostname)) return;
     const key = location.pathname;
     if (rawDone === key) return;
     rawDone = key;
@@ -557,7 +850,7 @@
   // Each displayed image is fetched again without cookies (from the browser cache when possible) and checked
   // for metadata text, appended data and near-invisible text. Turn off in the popup.
   async function checkImages() {
-    if (imgBusy || !settings.scanImages || settings.allow.includes(location.hostname)) return;
+    if (imgBusy || !settings.scanImages || settings.allow.includes(HOME.hostname)) return;
     imgBusy = true;
     try {
       const list = [...document.images].filter((im) => im.complete && im.naturalWidth >= 64 && im.naturalHeight >= 64 && (im.currentSrc || im.src));
@@ -591,18 +884,45 @@
     } catch (e) { /* extension was reloaded; this tab needs a refresh */ }
   }
 
-  function run() {
+  // fresh: drop a scan that is under way, because what it has read so far is out of date
+  let scanning = false, again = false;
+  async function run(fresh) {
     clearTimeout(timer);
-    if (settings.allow.includes(location.hostname)) {
+    if (scanning) { again = true; if (fresh === true) epoch++; return; }
+    firstChange = 0;
+    if (settings.allow.includes(HOME.hostname)) {
       clearOutlines(); hideAll(); report([], [], true);
     } else {
-      scan();
+      scanning = true;
+      try { await scan(); } catch (e) { console.warn('Roe: scan failed', e); }
+      scanning = false;
     }
     observer.takeRecords(); // ignore the changes Roe itself just made
-    if (!settings.allow.includes(location.hostname) && document.images.length !== imgCount) setTimeout(checkImages, 400);
+    if (again) { again = false; timer = setTimeout(run, 100); }
+    if (!settings.allow.includes(HOME.hostname) && document.images.length !== imgCount) setTimeout(checkImages, 400);
   }
 
-  const observer = new MutationObserver(() => { clearTimeout(timer); timer = setTimeout(run, 1200); });
+  // Rescan once the page has been quiet for a moment. A page that never goes quiet (a clock, an animation, or an attacker
+  // who wants to keep Roe waiting) is rescanned anyway. Both waits grow with the cost of a scan, so a heavy page stays usable.
+  let firstChange = 0, cost = 0;
+  const changed = () => {
+    const now = performance.now();
+    firstChange = firstChange || now;
+    const quiet = Math.max(1200, cost * 8), latest = Math.max(4000, cost * 30);
+    clearTimeout(timer);
+    timer = setTimeout(run, Math.max(0, Math.min(quiet, firstChange + latest - now)));
+  };
+  const observer = new MutationObserver(changed);
+  const WATCH = { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['style', 'class', 'hidden', 'open', 'alt', 'title', 'aria-label', 'aria-description', 'placeholder', 'content', 'value'] };
+  const watched = new WeakSet();
+  const watch = (root) => { if (!watched.has(root)) { watched.add(root); observer.observe(root, WATCH); } };
+  // Attaching a shadow root to an element that is already there fires no event, so look for new ones now and then.
+  let lastLook = 0;
+  setInterval(() => {
+    if (document.hidden || performance.now() - lastLook < cost * 20) return;
+    lastLook = performance.now();
+    for (const el of document.querySelectorAll('*')) { const s = shadowOf(el); if (s && !watched.has(s)) { changed(); return; } }
+  }, 5000);
 
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (!msg) return;
@@ -610,7 +930,7 @@
     else if (msg.type === 'roe:highlight') sendResponse(highlight(msg.id));
     else if (msg.type === 'roe:unhighlight') { clearHighlight(); hideAll(); sendResponse({ ok: true }); }
     else if (msg.type === 'roe:remove') sendResponse({ removed: removeNow(msg.ids) });
-    else if (msg.type === 'roe:rescan') { run(); sendResponse({ ok: true }); }
+    else if (msg.type === 'roe:rescan') { run(true); sendResponse({ ok: true }); }
   });
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local' || !(changes.mode || changes.allow || changes.ghRaw || changes.scanImages)) return;
@@ -618,7 +938,7 @@
     if (changes.allow) settings.allow = changes.allow.newValue || [];
     if (changes.scanImages) { settings.scanImages = changes.scanImages.newValue !== false; if (!settings.scanImages) { imgFindings = []; } else { imgSeen.clear(); imgCount = 0; } }
     if (changes.ghRaw) { settings.ghRaw = changes.ghRaw.newValue !== false; rawDone = ''; if (!settings.ghRaw) { remote = []; rawStatus = ''; } }
-    run();
+    run(true);
     checkRaw();
   });
 
@@ -627,6 +947,6 @@
     run();
     checkRaw();
     setTimeout(run, 2500); // catch content rendered late by single-page apps
-    observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+    watch(document);
   });
 })();

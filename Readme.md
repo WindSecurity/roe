@@ -72,12 +72,20 @@ Dashboard           Evidence log and agent access across every site
 - Standing instructions: polite text with no attack words that sets a rule for the agent
 - Agent-specific targeting: Claude, ChatGPT and Gemini
 - Five languages: English, Chinese, Spanish, French and German
+- Disguised text, undone before matching:
+  - look-alike letters from other alphabets, accent marks piled on letters, circled and small-capital letters
+  - number-for-letter spelling (`1gn0r3`), scrambled or misspelt words, words run together
+  - dots, dashes, spaces or markup between letters
+  - Base64, hex, binary, character codes, URL, HTML and `\u` escapes, ROT13 and reversed text, also when nested
 
 ### Hidden From You, Readable By Agents
 
-- `display: none`, `visibility`, `opacity: 0`, near-zero font size
-- Off-screen, clipped, zero-size and collapsed content
-- Text colored to match its background
+- `display: none`, `visibility`, opacity near zero (also added up over parents), near-zero font size
+- Off-screen, clipped, masked, zero-size and collapsed content
+- Text shrunk by a transform or zoom, or covered by another element
+- Text colored to match its background, in any CSS color format
+- Open and closed shadow roots, inline (`srcdoc`) frames, and text drawn by CSS `::before` and `::after`
+- `data-*` attributes and JSON-LD
 - HTML comments, `<template>`, `alt`, `title`, `aria-*`, hidden inputs, `meta`
 - Tab titles and file names inside links
 - Invisible Unicode: tag characters, variation selectors, zero-width binary
@@ -208,7 +216,8 @@ GitHub: [github.com/WindSecurity](https://github.com/WindSecurity)
 - [Changelog](CHANGES.md)
 - [Installation guide](INSTALLATION-GUIDE.md)
 - [Manual test page](injection-test-v2.html)
-- [Detector test suite](test-detector.js)
+- [Detector test suite](test-detector.js): `node test-detector.js`
+- [Real-browser test suite](test-extension.mjs): `node test-extension.mjs`, needs Node 22 and Edge or Chromium
 
 ## Supported Platforms
 
