@@ -1,0 +1,16 @@
+{
+  "name": "roe-mcp",
+  "version": "1.0.0",
+  "description": "MCP server for Roe: finds hidden prompt injections in web pages, text and files.",
+  "type": "module",
+  "license": "MIT",
+  "bin": { "roe-mcp": "server.mjs" },
+  "engines": { "node": "^22.22.2 || >=24.15" },
+  "scripts": { "start": "node server.mjs", "stdio": "node server.mjs --stdio", "test": "node --test test/*.test.mjs" },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "jsdom": "31.3.0",
+    "pdfjs-dist": "6.5.438",
+    "zod": "4.6.7"
+  }
+}

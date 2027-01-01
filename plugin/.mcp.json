@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "roe": { "type": "http", "url": "https://YOUR-ROE-HOST.example.com/mcp" }
+  }
+}

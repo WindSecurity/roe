@@ -298,6 +298,7 @@
       lastBlock = blk; line += (line ? ' ' : '') + n.nodeValue.trim();
     }
     if (line) visible.push(line);
+    S.visibleText = visible.join('\n'); // read by the MCP server to build a cleaned copy
     addPiece(S, visible.join('\n'), { hidden: false, technique: 'visible text', where: label });
     flush(S, hid, label);
 

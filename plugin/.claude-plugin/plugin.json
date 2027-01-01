@@ -1,0 +1,8 @@
+{
+  "name": "roe",
+  "displayName": "Roe",
+  "version": "1.0.0",
+  "description": "Finds hidden prompt injections in web pages, text and files before your AI agent acts on them.",
+  "author": { "name": "Wind Security", "url": "https://github.com/WindSecurity" },
+  "license": "MIT"
+}
